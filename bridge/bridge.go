@@ -1,0 +1,2319 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 SukramJ.
+
+// Package bridge orchestrates the Matter bridge runtime: endpoint
+// topology assembly, IM dispatcher wiring, UDP listener, and mDNS
+// advertisement. The bridge is the single composition unit a host
+// starts (node.Node starts it for a host that uses the facade).
+//
+// Layering: bridge depends on every other Matter sub-package
+// (endpoint, transport/udp, mdns, im) but on no daemon-internal
+// types — the assembled endpoint topology is supplied via the
+// [Snapshotter] callback, so the host keeps ownership of its device
+// model and this package imports none of it.
+//
+// Lifecycle: [New] → [Start] → (optional) [Reassemble] → [Stop].
+// Start is idempotent (returns ErrAlreadyStarted on a second call).
+// Stop is idempotent and safe to call after a failed Start.
+//
+// Transports: Start binds the UDP socket and, when [Config].TCP.Incoming
+// is set, a TCP listener on the same port (matter.js
+// ServerNetworkRuntime.ts:203-214). Every message enters through one
+// transport-neutral receive path and every reply leaves on the
+// connection the request arrived on (conn.go). Over TCP, MRP is off,
+// session establishment is not served yet (an unsecured message is
+// dropped), and a dropped connection closes every session bound to it.
+// Config.TCP is configuration, not a port: the zero value is TCP off
+// and the bridge behaves exactly as without it.
+//
+// # Bring-up sequence
+//
+// [New] takes only a [Snapshotter], an [mdns.Advertiser] and a
+// [Config]; every other collaborator arrives through an Attach / Set
+// call afterwards. That keeps the constructor free of the daemon's
+// chicken-and-egg cycles (the operational session manager needs the
+// bridge's listener, the bridge needs the manager), at the cost of a
+// bridge that compiles, starts and serves while wired to nothing.
+//
+// It does not fail loudly when a collaborator is missing. [New] installs
+// a noop for each unattached port, so a half-wired bridge binds its UDP
+// socket, publishes its mDNS record and answers datagrams — it simply
+// answers them wrongly. The list below is therefore the actual
+// requirement, ordered as a host should call it, each entry stating what
+// a skip costs. Two failure modes recur and are not interchangeable:
+// *fails closed* means requests are refused, which is at least visible
+// as a denial on the controller; *silent* means the reply looks
+// well-formed and the missing behaviour never shows up as an error
+// anywhere.
+//
+// Before [Start] — these are read once at Start, or feed a component
+// Start constructs, so attaching them later has no effect until the
+// next [Reassemble] (or, for the ACK tracker, not at all on a bridge
+// that is already running):
+//
+//   - AttachACLLister — FAILS CLOSED. The lister reaches the dispatcher
+//     only in reassembleLocked, which Start runs. Without one,
+//     TopologyDispatcher.CheckACL denies every fabric-scoped request
+//     with UnsupportedAccess (endpoint/dispatcher.go:790-802): a bridge
+//     that pairs normally and then answers nothing. A deployment that
+//     means to run unguarded passes [endpoint.UnenforcedACL] — the
+//     explicit spelling of the same effect.
+//   - AttachSessionLookup — silent. The default noopSessionLookup misses
+//     on every id, so each encrypted datagram is dropped as
+//     ErrSessionMissing. CASE can complete and still carry no traffic.
+//   - AttachPaseHandlerProvider (or the singleton AttachPaseHandler) —
+//     fails closed. The noop returns ErrPaseHandlerMissing for all three
+//     PASE opcodes, so commissioning cannot begin. The provider wins
+//     when both are wired; prefer it, since the singleton serialises
+//     commissioners onto one handler.
+//   - AttachCaseHandlerProvider (or the singleton AttachCaseHandler) —
+//     fails closed via ErrCaseHandlerMissing. Use the provider: a
+//     singleton CaseAdapter sticks in Finished after the first Sigma3
+//     and rejects the parallel CASE sessions Apple Home opens from two
+//     addresses at once.
+//   - AttachAckTracker — silent, and wider than its name suggests. It
+//     also constructs the outbound reliability tracker, so without it
+//     sendReply never sets NeedsAck (reply.go:149,157): the bridge
+//     neither emits standalone ACKs nor retransmits its own reliable
+//     messages, and every reply degrades to best-effort UDP.
+//   - AttachAckHandler — silent and narrow: the per-exchange owed-ack
+//     tracker an inbound piggybacked ACK discharges (securechannel.go);
+//     unwired, the bridge still acknowledges through the AckTracker, it
+//     only cannot clear an owed standalone ACK early.
+//   - AttachSubscriptionManager — silent, and the most deceptive of the
+//     set. A Subscribe still returns the complete initial ReportData,
+//     but with HasSubscription=false and SubscriptionID=0, and no report
+//     ever follows; EmitEvent still appends to the event log and fans
+//     out to nobody. The controller sees a successful subscribe and a
+//     device that never changes.
+//   - AttachSessionRegistry — silent. Inbound CloseSession stops closing
+//     anything, [Stop] tears sessions down without the CloseSession
+//     farewell (leaving controllers on stale sessions after a restart),
+//     and the two reverse hooks this call self-wires — the graceful-close
+//     notifier and the mDNS reannounce trigger — are never installed.
+//     The registry's close hook is wired by the host and calls
+//     [Bridge.SessionClosed] besides the subscription manager's
+//     CloseSession; without it a TCP connection whose sessions were
+//     reaped or removed with their fabric stays open until the peer
+//     closes it.
+//   - AttachSubscriptionStore — silent. Start loads the previous run's
+//     subscriptions from it and clears it; each subscription of a CASE
+//     session is written when it becomes active and deleted when it is
+//     terminated (docs/adr/0008). Without one nothing survives a restart:
+//     every controller waits out its own subscription liveness timeout
+//     before it re-subscribes, and the device looks unresponsive for that
+//     long. Every store.Port satisfies the port. SetSubscriptionPersistence
+//     (false) switches recording and re-establishment off altogether —
+//     matter.js's `persistenceEnabled`; on by default.
+//
+// Cluster surface — order matters within this group, but not relative
+// to [Start]: attaching clusters republishes them onto the live
+// topology immediately as well as on the next [Reassemble]:
+//
+//   - AttachRootClusters, then AttachAggregatorClusters. Skipping either
+//     leaves that endpoint with no servers. A concrete-endpoint read
+//     then returns UnsupportedCluster, but a wildcard read — what a
+//     commissioner actually sends — silently skips the endpoint
+//     (endpoint/dispatcher.go:155-169), so the bridge reads as present
+//     and empty rather than broken.
+//   - AttachRootPartsListProvider and AttachAggregatorPartsListProvider
+//     MUST follow their AttachRootClusters / AttachAggregatorClusters
+//     call: each walks the already-attached slice for the Descriptor
+//     cluster (0x001D) and installs the provider on it. Called first, or
+//     with no Descriptor mounted, they return false and wire nothing —
+//     check the bool, because the only other symptom is a PartsList
+//     frozen at whatever the Descriptor was constructed with.
+//
+// Group communication — needed by any node with a Groups server, which
+// a node with lights or plugs has:
+//
+//   - AttachGroupMessaging — fails closed, silently. Pass the
+//     *groups.Manager GroupKeyManagement and the assembler
+//     (endpoint.Config.Groups) were given. Without it every group message
+//     is dropped, no multicast group is joined, a fabric removal leaves
+//     the group state behind and GroupTable changes reach no subscriber;
+//     since a group message is never answered, a controller sees a group
+//     command that did nothing. Attach before or after Start; the
+//     memberships are joined once both the port and the socket exist.
+//     The same port carries each group message's outcome to the
+//     Groupcast server's GroupcastTesting.
+//   - AttachAuxiliaryACL — fails closed, silently; needed once the root
+//     mounts the Groupcast server (core.NewGroupcast), which turns on
+//     AccessControl's Auxiliary feature. Pass the same *groups.Manager.
+//     Without it the dispatcher keeps the feature off: the auxiliary
+//     Operate grants a JoinGroup / ConfigureAuxiliaryAcl with
+//     UseAuxiliaryAcl creates are listed in AccessControl.AuxiliaryAcl
+//     but not enforced, so a group command relying on one is dropped
+//     like any other unauthorised group message — unanswered.
+//
+// Genuinely optional — a skip costs exactly the named feature:
+//
+//   - AttachCommissioningWindow stores the tracker for
+//     [Bridge.CommissioningWindow] to hand back; the bridge itself never
+//     reads it. Skipping it does not affect the mDNS commissionable
+//     record, which [Bridge.AnnounceCommissioning] publishes from its
+//     own argument.
+//   - AttachCaseInitiatorProvider and AttachOperationalResolver, then a
+//     call to [Bridge.ReestablishFormerSubscriptions] once the host's CASE
+//     identities are loaded (before it announces its operational
+//     records) — silent. Together they re-establish the former
+//     subscriptions under their old ids: the bridge resolves each
+//     controller's operational instance, opens CASE to it as the
+//     initiator, and re-sends the priming report. A skipped piece drops
+//     every former subscription; the controllers then recover through
+//     their liveness timeout, as without a store. This narrow initiator
+//     is the only one in the module (docs/adr/0008).
+//   - AttachBDXResponder — fails closed. The responder (a *bdx.Responder)
+//     serves the BDX exchanges a peer opens on a secure session — an OTA
+//     requestor's ReceiveInit for the image a provider offered — on the
+//     session the *Init arrived on. Without one such an exchange is
+//     acknowledged and dropped as a protocol without a handler
+//     ([ErrUnknownProtocol]), and a requestor's download fails.
+//   - AttachDiagnosticEvents makes [Bridge.DiagnosticEvents] non-empty.
+//   - AttachMetrics — silent. Without a port the named counters and
+//     gauges (contract.MetricNames) are recorded nowhere; the bridge's own
+//     readers (DeviceLoad, RecoveredPanics) count on.
+//   - SetOnReassembled, SetOnFabricAdded and SetOnFabricRemoved are
+//     nil-safe observer hooks.
+//   - SetDeviceTypeValidation — visible either way. Start and every
+//     Reassemble judge the topology against its device types; the
+//     default, matter.js's warn mode, logs each new violation once
+//     ("matter.devicetype.violation") and refuses only a misplaced
+//     singleton, strict refuses any new violation, off judges nothing but
+//     singleton placement. [Bridge.DeviceTypeViolations] returns what the
+//     installed topology violates (docs/adr/0016).
+package bridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/SukramJ/go-fabric/clock"
+	mattercore "github.com/SukramJ/go-fabric/cluster/core"
+	"github.com/SukramJ/go-fabric/contract"
+	"github.com/SukramJ/go-fabric/diagevent"
+	"github.com/SukramJ/go-fabric/endpoint"
+	"github.com/SukramJ/go-fabric/im"
+	"github.com/SukramJ/go-fabric/im/subscription"
+	"github.com/SukramJ/go-fabric/mdns"
+	"github.com/SukramJ/go-fabric/transport/mrp"
+	"github.com/SukramJ/go-fabric/transport/tcp"
+	"github.com/SukramJ/go-fabric/transport/udp"
+)
+
+// Errors.
+var (
+	// ErrNotStarted surfaces when methods that require a running bridge
+	// are called before [Start] (or after [Stop]).
+	ErrNotStarted = errors.New("bridge: not started")
+	// ErrAlreadyStarted surfaces from a second [Start] call on the
+	// same bridge instance.
+	ErrAlreadyStarted = errors.New("bridge: already started")
+)
+
+// Snapshotter supplies the endpoint topology the bridge serves.
+//
+// The bridge consumes a topology; it does not build one. Assembly —
+// walking a device model, deciding which sources are exposed, mapping
+// them onto clusters — is the host's job, and keeping it there is what
+// lets this package stay free of the daemon's model packages. A host
+// closure typically composes its own walk with the topology assembler
+// it owns:
+//
+//	func(ctx context.Context) (*endpoint.Topology, error) {
+//	    return assembler.AssembleDevices(ctx, walkTheRegistry(ctx))
+//	}
+//
+// The bridge calls Snapshotter once at [Start] and on every
+// [Reassemble]; it never caches the result — every call gets a freshly
+// assembled topology. Returning a nil topology without an error is a
+// programming error and is rejected as one.
+type Snapshotter func(ctx context.Context) (*endpoint.Topology, error)
+
+// Config bundles the bridge's identity and listener parameters. All
+// fields are validated at [New] time.
+//
+// It carries nothing that governs topology assembly — which sources are
+// exposed, whether measurements become endpoints, how labels are
+// resolved. Those belong to whoever builds the topology behind the
+// [Snapshotter], and holding a second copy of them here would be a
+// setting that looks live and changes nothing.
+type Config struct {
+	// Listen is the UDP bind address. Empty defaults to ":5540" via
+	// the udp package's MatterPort default.
+	Listen string
+
+	// PreferIPv4 forces an IPv4-only socket. Defaults to dual-stack
+	// IPv6 (which also accepts IPv4 traffic).
+	PreferIPv4 bool
+
+	// TCP selects the Matter TCP transport: a listener on the UDP
+	// socket's port for Incoming, and the T key of the operational
+	// record for both roles. The zero value is TCP off. See [TCPConfig].
+	TCP TCPConfig
+
+	// VendorID is the bridge's IANA-assigned vendor identifier
+	// (BasicInformation.VendorID, Matter §11.1.5.2). Mandatory.
+	VendorID uint16
+
+	// ProductID is the bridge's vendor-assigned product identifier
+	// (BasicInformation.ProductID, Matter §11.1.5.4). Mandatory.
+	ProductID uint16
+
+	// NodeLabel is the bridge's user-visible label
+	// (BasicInformation.NodeLabel, Matter §11.1.5.6). Mandatory.
+	NodeLabel string
+
+	// Discriminator is the 12-bit Matter commissioning discriminator
+	// (Matter §5.1.3.1). Surfaces in the commissionable mDNS record;
+	// commissioner UIs use it to pre-filter candidates. Bits above
+	// the 12-bit limit are masked off at advertise time.
+	Discriminator uint16
+
+	// AdvertiseTimeout caps the per-call timeout for mDNS publish /
+	// withdraw operations. Defaults to 5 seconds when zero. Each
+	// individual call is given its own context derived from the
+	// caller's; no global ticker is involved.
+	AdvertiseTimeout time.Duration
+	// Clock is the bridge's time source: the acknowledgement pump, MRP
+	// stamps, the TimedRequest window, PASE lockout, the subscription
+	// reports' timers and every other interval of the device side. nil is
+	// [clock.System]. A [github.com/SukramJ/go-fabric/node] hands its
+	// own clock in here.
+	Clock clock.Clock
+	// MaxPathsPerInvoke is the most commands one InvokeRequest may carry;
+	// a larger batch is refused with InvalidAction. 0 is
+	// [im.DefaultMaxPathsPerInvoke]. The host advertises the same value
+	// (BasicInformation MaxPathsPerInvoke, the CASE and PASE session
+	// parameters); [github.com/SukramJ/go-fabric/node] sets all three.
+	// Mirrors matter.js InteractionServer.ts:198, which takes it from the
+	// node's BasicInformation state.
+	MaxPathsPerInvoke uint16
+}
+
+// validate reports whether the config carries every required field.
+// Mirrors endpoint.Config.Validate so callers see one consistent
+// failure mode.
+func (c Config) validate() error {
+	if c.VendorID == 0 {
+		return errors.New("bridge: Config.VendorID must be non-zero")
+	}
+	if c.ProductID == 0 {
+		return errors.New("bridge: Config.ProductID must be non-zero")
+	}
+	if c.NodeLabel == "" {
+		return errors.New("bridge: Config.NodeLabel must be non-empty")
+	}
+	return nil
+}
+
+// Bridge owns the live Matter runtime: the assembled topology, the
+// dispatcher routing IM Read/Write/Invoke into cluster servers, the
+// UDP listener accepting Matter datagrams, and the mDNS advertiser
+// announcing the bridge to commissioners.
+//
+// Concurrency: Bridge is safe for concurrent use after Start. The
+// topology / dispatcher pair is swapped atomically on [Reassemble]
+// so in-flight IM dispatches see a consistent view.
+type Bridge struct {
+	// clock is cfg.Clock resolved; it never changes after New.
+	clock clock.Clock
+	// groupRx serialises the group-message receive path: decode, replay
+	// check, dispatch and the GroupcastTesting outcome of one datagram
+	// complete before the next group datagram is looked at. See
+	// [Bridge.dispatch].
+	groupRx sync.Mutex
+
+	// load counts the Interaction Model traffic GeneralDiagnostics'
+	// DeviceLoadStatus reports (see device_load.go).
+	load deviceLoadCounters
+
+	// deviceTypes judges every assembled topology against its device types
+	// (devicetype_validation.go); nil until first used, then matter.js's
+	// default mode, warn.
+	deviceTypes *endpoint.DeviceTypeValidator
+
+	cfg Config
+	// There is deliberately no endpoint.Store here. The bridge consumes an
+	// assembled topology through [Snapshotter] and never reads endpoint
+	// records itself; the store belongs to whoever builds that topology
+	// (typically an endpoint assembler the host owns). A field held here
+	// would be a collaborator that looks wired and is never called.
+	aclLister endpoint.ACLLister // ACL source for the dispatcher's CheckACL; nil denies every operational request
+	// auxACL supplies the AccessControl Auxiliary feature's entries to
+	// the dispatcher; nil keeps the feature off. See AttachAuxiliaryACL.
+	auxACL      endpoint.AuxiliaryACLLister
+	snapshotter Snapshotter
+	logger      *slog.Logger
+	advertiser  mdns.Advertiser
+
+	// mu guards the bridge's mutable state: the listener, topology and
+	// dispatcher, the attached collaborators and cluster servers, the
+	// unsubscribe lists, the serve and pump lifecycle (started and the
+	// cancel/done pairs), the PASE lockout and in-flight handshake, the
+	// commissioning window and its instance name, deviceTypes, groupMessaging
+	// and the onReassembled / onFabricAdded / onFabricRemoved hooks. Start
+	// takes it only to commit, so readers do not wait for the listener's bind.
+	mu         sync.RWMutex
+	listener   *udp.Listener
+	topology   *endpoint.Topology
+	dispatcher *endpoint.TopologyDispatcher
+
+	// rootClusters carry the cluster servers the daemon attached to
+	// endpoint 0 (BasicInformation, GeneralCommissioning, …). Held on
+	// the bridge so [Bridge.Reassemble] can re-stamp them onto each
+	// freshly assembled root endpoint without the daemon re-attaching.
+	rootClusters []contract.ClusterServer
+	// aggregatorClusters carry the cluster servers attached to the
+	// Aggregator endpoint (EP 1) — Descriptor (mandatory) + optional
+	// Identify. Apple-bridge topology fix: EP 1 hosts the
+	// Aggregator device type and its Descriptor.PartsList enumerates
+	// the bridged children. Mirrors matter.js's
+	// `examples/device-bridge-onoff/src/BridgedDevicesNode.ts`.
+	aggregatorClusters []contract.ClusterServer
+	sessions           SessionLookup
+	paseHandler        PaseHandler
+	paseProvider       PaseHandlerProvider // optional; wins over paseHandler when set
+	caseHandler        CaseHandler
+	caseProvider       CaseHandlerProvider // optional; wins over caseHandler when set
+	ackHandler         AckHandler
+	ackTracker         *mrp.AckTracker // optional; when set the pump goroutine runs
+	// diagEvents records the moments that explain a failed pairing.
+	// Optional: a nil ring drops every record, which is what keeps the
+	// receive path safe when nothing wired one.
+	//
+	// Atomic because the record calls sit on the per-datagram receive
+	// path, which runs concurrently with every attach: a plain field
+	// would be a data race the moment a ring is attached to a serving
+	// bridge, and taking b.mu per datagram would put the whole receive
+	// path behind the bridge's topology lock.
+	diagEvents atomic.Pointer[diagevent.Ring]
+	// metrics is the attached metrics port ([Bridge.AttachMetrics]); nil
+	// records nothing. sessionCount is the session registry's counter
+	// for the sessions.open gauge. Both atomic for the same reason as
+	// diagEvents.
+	metrics      atomic.Pointer[metricsPort]
+	sessionCount atomic.Pointer[sessionCounterRef]
+
+	subManager *subscription.Manager // optional; when set Subscribe is fully wired
+
+	// groupMessaging authenticates group messages and names the
+	// multicast groups to join; noop until AttachGroupMessaging.
+	groupMessaging GroupMessaging
+	// groupNetMu serialises the multicast-membership reconciler over
+	// groupMember (the started socket), groupJoined (addresses joined),
+	// groupJoinFailed (addresses whose join failed and is retried) and
+	// groupJoinRetry (the pending retry after a failed join).
+	groupNetMu  sync.Mutex
+	groupMember multicastMember
+	groupJoined map[string]net.IP
+	// groupJoinFailed are the wanted addresses whose last join failed: a
+	// failure streak logs at info once, its repeats at debug.
+	groupJoinFailed map[string]struct{}
+	groupJoinRetry  clock.Timer
+
+	// measurementUnsubscribers holds the unsubscribe closures returned
+	// by [contract.ChangeNotifier.OnMatterValueChanged] for
+	// every bridged endpoint whose source pushes value changes. Called
+	// and cleared at the start of each reassemble + when a fresh
+	// subscription manager is attached, then re-populated by
+	// [Bridge.wireMeasurementListenersLocked]. Without re-wiring on
+	// reassemble the listeners would either leak (no cleanup) or point
+	// at stale topology entries (cleanup but no re-bind).
+	measurementUnsubscribers []func()
+	// switchUnsubscribers holds the unsubscribe closures returned by
+	// [generic.ButtonGroup.WireMatterSwitchHandler] (via the
+	// matterSwitchSubscribable assertion) and by a position source's
+	// WireMatterSwitchPositions (matterSwitchPositionReporter) for every
+	// bridged GenericSwitch endpoint. Drained at the start of each reassemble:
+	// the wiring registers update hooks on the underlying press DP(s),
+	// and without teardown the hooks would accumulate across
+	// reassembles — every physical press would then emit one duplicate
+	// Matter event per prior topology rebuild.
+	switchUnsubscribers []func()
+	handlerCtx          context.Context // cancelled at Stop so in-flight IM handlers unwind
+	serveCancel         context.CancelFunc
+	serveDone           chan struct{}
+	pumpCancel          context.CancelFunc // optional; nil when no AckTracker wired
+	pumpDone            chan struct{}
+	started             bool
+	// reannounces is the session re-announce goroutines
+	// (triggerSessionReannounce), added under mu while started and waited
+	// for by Stop before the advertiser closes.
+	reannounces sync.WaitGroup
+
+	// routing bundles the exchange-src / timed-deadline / sub-target /
+	// status-response-wait tables the receive, ack-pump, and subscribe
+	// pipelines share. See [exchangeRouting] for the per-table
+	// semantics and lifecycle.
+	routing exchangeRouting
+
+	// outboundReliable bookkeeps reliable outbound messages we sent
+	// (subscription reports today; future command responses
+	// tomorrow). Inbound HasAck=true datagrams clear the matching
+	// counter; the ACK pump goroutine ticks the tracker periodically
+	// to re-send unacked entries per Matter §4.12.6. nil when no
+	// AckTracker is wired (test paths).
+	outboundReliable *outboundReliableTracker
+
+	// icd is the ICD state of a node that is an ICD (icd.go): the MRP
+	// pad, the inbound-activity hook and the advertisement source.
+	icd icdPorts
+
+	// sigma1Replied tracks the SHA-256 hash of the Sigma1 payload we
+	// already produced a Sigma2 reply for, keyed by exchangeID. Apple
+	// iOS multicasts the same Sigma1 onto IPv4 + IPv6-LL + IPv6-Global
+	// simultaneously, so the same exchange receives 5 identical Sigma1
+	// datagrams in rapid succession. Bug A (sigma.Responder mutex +
+	// equality cache) ensures every parallel handler invocation returns
+	// byte-identical Sigma2 bytes — but `sendReply` still fires for
+	// every invocation, putting 5 Sigma2 datagrams on the wire. Apple
+	// processes the first, advances to AwaitingStatusReport, sends
+	// Sigma3, and then receives our late Sigma2 copies in state 3 with
+	// `CASESession.cpp:2507: CHIP Error 0x0000002A: Invalid message
+	// type` → commissioning aborts with "General error: 42".
+	//
+	// This map gates `sendReply` in the SC-router's Sigma1 branch: the
+	// first Sigma1 arrival on an exchange records its payload hash and
+	// fires the reply; subsequent arrivals on the same exchange with
+	// matching hash log + drop. Sigma3 receive forgets the exchange so
+	// re-use under the same exchange-id-after-rollover stays correct.
+	// Mirrors matter.js's `CaseServer.ts::onSigma1` which serialises +
+	// short-circuits replays via `fabric.locked` + per-exchange state.
+	sigma1Replied map[uint16][32]byte
+
+	// reportCounterOwner maps an outbound-reliable MessageCounter to
+	// the subscription ID that owns it. Populated by
+	// reportSubscription right after tracker.Track; consumed when the
+	// ACK pump observes [mrp.ErrMaxRetransmissionsReached] so the
+	// peer-vanished subscription can be reaped from the manager
+	// instead of staying live and burning ticks forever. Cleared on
+	// successful Ack via [Bridge.releaseReportCounter].
+	reportCounterOwner sync.Map // map[uint32]uint32  (counter → subscriptionID)
+
+	// subSendErrorCount tracks how many consecutive send failures the
+	// ongoing report path has accumulated per subscription. matter.js's
+	// ServerSubscription.ts retries an ongoing report up to 2 times
+	// before cancelling; this counter implements the same back-off so
+	// a transient send error (e.g. a momentary socket-write hiccup or
+	// fabric reload race) does not immediately reap an otherwise-healthy
+	// subscription. Reset to 0 on the first successful send. Subs that
+	// never reach 0 again — peer truly gone — exceed the cap and get
+	// closed via the existing eviction path.
+	subSendErrorCount sync.Map // map[uint32]int  (subscriptionID → consecutive failures)
+
+	// eventLog is the persistent (in-process lifetime) event buffer.
+	// Every call to [Bridge.EmitEvent] appends to this log in addition
+	// to fanning out to live subscriptions. Controllers that send a
+	// ReadRequest with EventRequests (e.g. chip-tool `read-event-by-id`,
+	// Apple MTRDevice liveness checks) get their answers from here.
+	// Allocated at New time; never nil.
+	eventLog *im.EventLog
+
+	// commissioningWindow tracks the live AdministratorCommissioning
+	// (0x003C) window state. Optional; nil means the cluster on the
+	// root endpoint reports BUSY for any incoming Open/Revoke command.
+	// Wired via [AttachCommissioningWindow].
+	commissioningWindow *CommissioningWindow
+
+	// paseFailures counts consecutive real PASE pairing errors so the
+	// bridge can abort the commissioning window after too many, mirroring
+	// matter.js PaseServer's PASE_COMMISSIONING_MAX_ERRORS brute-force cap.
+	// Reset when a new PASE acceptor is installed (a window boundary) and
+	// when the cap fires. See [Bridge.recordPaseFailure].
+	paseFailures atomic.Int32
+
+	// paseLockoutUntil / paseLockoutStreak implement the timed half of
+	// the brute-force cap: reaching [paseMaxErrors] refuses PASE until
+	// paseLockoutUntil, and each further lockout without an operator
+	// intervention doubles the cooldown up to [paseLockoutMaxCooldown].
+	// The cooldown is what makes the refusal recoverable — an
+	// uncommissioned bridge keeps its configured-passcode acceptor armed
+	// with no window open, so a permanent latch would let any LAN host
+	// disable pairing for the daemon's lifetime. Guarded by b.mu; a zero
+	// paseLockoutUntil means "never locked out". See
+	// [Bridge.recordPaseFailure] and [Bridge.paseLockedOut].
+	paseLockoutUntil  time.Time
+	paseLockoutStreak int
+
+	// preserveLockoutOnReset makes [Bridge.resetPaseFailures] keep an
+	// in-force lockout instead of clearing it. It is raised only while
+	// [Bridge.recordPaseFailure] drives the cap's own RevokeWindow — that
+	// revoke runs the window's restore closure synchronously, which
+	// re-attaches the configured PASE acceptor and would otherwise clear
+	// the lockout microseconds after it was engaged (the guessing then
+	// continues at full rate). An operator-initiated fresh window open
+	// leaves the flag clear and still starts with a clean budget.
+	preserveLockoutOnReset atomic.Bool
+
+	// paseInFlightExchange / paseInFlightSince implement the
+	// single-active-PASE invariant (Matter §4.13.1): while one PASE
+	// handshake is in progress the bridge SHALL NOT accept another —
+	// otherwise a second commissioner's PBKDFParamRequest silently
+	// replaces the first one's in-flight verifier state. Guarded by
+	// b.mu; zero exchange + zero time = idle. An abandoned handshake
+	// self-expires after [pasePairingTimeout] so a crashed
+	// commissioner cannot lock pairing out for the whole window.
+	// Mirrors matter.js PaseServer.ts:80-86 onNewExchange (reject
+	// while a pairing messenger / timer is active) + :127 the 60 s
+	// pairing timer.
+	paseInFlightExchange uint16
+	paseInFlightSince    time.Time
+
+	// unsecuredWindows holds a per-source-node-id [mrp.Window] duplicate
+	// detector for unsecured (SessionID==0, PASE) traffic, so a
+	// retransmitted Pake1/Pake3 is acked without re-invoking the handshake
+	// handler. Keyed by SourceNodeID (uint64) → *mrp.Window. Cleared on
+	// each PASE-acceptor swap (a commissioning-window boundary) so it stays
+	// bounded to the current window's transient commissioners. Mirrors
+	// matter.js UnsecuredSession's MessageReceptionState.
+	unsecuredWindows sync.Map
+	// unsecuredWindowCount tracks the live entry count of unsecuredWindows so
+	// creation can be capped at [maxUnsecuredWindows]: SourceNodeID is
+	// attacker-controlled in unsecured PASE traffic, and within a single open
+	// commissioning window a spoofed-source flood would otherwise grow the map
+	// without bound. Reset to 0 alongside the Clear at each window boundary.
+	unsecuredWindowCount atomic.Int64
+
+	// commissioningInstanceName remembers the mDNS instance name the
+	// bridge published via [Bridge.AnnounceCommissioning] so the
+	// matching [Bridge.WithdrawCommissioning] call can target the
+	// right record. Empty means "no commissioning record outstanding".
+	commissioningInstanceName string
+
+	// onReassembled, when non-nil, is invoked at the end of every
+	// successful Reassemble with the bridged-endpoint count (excluding
+	// the root). Wired by the daemon to publish
+	// `matter.endpoint_assembled` over the WebSocket hub. Nil safe.
+	onReassembled func(endpointCount int)
+
+	// onFabricAdded, when non-nil, fires after the
+	// OperationalCredentials cluster successfully installs a fabric
+	// (post-AddNOC). Wired by the daemon to publish
+	// `matter.fabric_added` over the WebSocket hub. Nil safe.
+	onFabricAdded func(fabricIndex uint8)
+
+	// onFabricRemoved, when non-nil, fires after the
+	// OperationalCredentials cluster successfully drops a fabric
+	// (post-RemoveFabric). Wired by the daemon to publish
+	// `matter.fabric_removed` over the WebSocket hub. Nil safe.
+	onFabricRemoved func(fabricIndex uint8)
+
+	// unsecuredCounter generates monotonic MessageCounter values for
+	// SessionID==0 replies (PASE / commissioning chatter pre-CASE).
+	// Encrypted sessions get their counters from the underlying
+	// channel.Session. Atomic so the receive goroutine can fan out
+	// without blocking on the bridge's mutex.
+	unsecuredCounter atomic.Uint32
+
+	// outboundExchangeID allocates fresh 15-bit exchange identifiers
+	// for server-initiated exchanges (subscribe ongoing reports,
+	// future timed-write / spontaneous-event paths). The high bit
+	// (0x8000) is reserved by Matter §4.13 as the Initiator flag —
+	// our exchange IDs therefore stay inside [1, 0x7FFF]. Mirrors
+	// matter.js packages/protocol/src/protocol/MessageExchange.ts
+	// where the ExchangeManager hands out a 15-bit counter via
+	// `ExchangeManager.#getNextExchangeId`.
+	outboundExchangeID atomic.Uint32
+
+	// startClaim is the race-free entry guard for [Bridge.Start].
+	// CAS-claimed at entry; reset on failure paths. Distinct from
+	// [Bridge.started] (which signals "fully started" under b.mu)
+	// because the start sequence opens a UDP listener — if we held
+	// b.mu across that, concurrent reads (Topology, Dispatcher)
+	// would block on the listener's bind latency.
+	startClaim atomic.Bool
+
+	// openUDP, when set (internal/bridgeseam UseListener), opens the
+	// UDP listener Start serves instead of binding a socket: fabrictest's
+	// in-memory network. Nil binds Config.Listen.
+	openUDP atomic.Pointer[func() (*udp.Listener, error)]
+
+	// sessionMissTracker counts decrypt-side session-id lookup misses
+	// per source-address so the receive path can surface a single
+	// operator-actionable warning (with the "iPhone reboot" remediation
+	// hint) instead of N debug rows. The Apple iPhone holds a stale
+	// CHIP SecureSession in MTRDeviceController after a RemoveFabric;
+	// subsequent pair attempts from the same iPhone re-emit the old
+	// session-id and only an iPhone reboot clears the cache. matter.js
+	// and chip both drop these datagrams silently — go-fabric does
+	// the same on the wire, but a once-per-burst INFO log makes the
+	// failure mode self-diagnosing.
+	sessionMissTracker sessionMissBurst
+
+	// sessionRegistry is the optional seam to the operational session
+	// manager, wired via [Bridge.AttachSessionRegistry]. The
+	// Secure-Channel path uses it to close a session on an inbound
+	// CloseSession StatusReport, and [Bridge.Stop] uses it to drain
+	// every session with a graceful CloseSession farewell before the
+	// listener goes away. nil when the daemon has not wired one (test
+	// fixtures) — both paths degrade to no-ops.
+	sessionRegistry SessionRegistry
+
+	// sessionPeerAddrs remembers the last authenticated UDP source
+	// address per secure session (sessionID → *net.UDPAddr), fed by
+	// the receive pipeline for every datagram that decrypts under the
+	// session. The outbound CloseSession sender and the ongoing
+	// subscription reporters route on it; matter.js keeps the
+	// equivalent association on the session itself via its
+	// MessageChannel (packages/protocol/src/session/Session.ts,
+	// `get channel()`) and refreshes it from inbound traffic
+	// (ExchangeManager.ts:425-431).
+	// Entries are dropped on an inbound CloseSession and on every
+	// graceful close the operational manager notifies. Teardown paths
+	// that skip that notifier (fabric removal, NOC rotation, manager
+	// shutdown) leave the entry behind until the id is reused: the
+	// id space is uint16 and the next session that draws the same id
+	// overwrites it on its first authenticated datagram, so the map
+	// stays bounded and cannot outlive a reuse.
+	sessionPeerAddrs sync.Map
+
+	// connRoutes maps each connection a message arrived on (a
+	// transport.Conn other than the UDP adapter) to its one reply route,
+	// so the sessions bound to it can be found when it drops
+	// (conn.go evictConn).
+	connRoutes sync.Map
+
+	// sessionRouteOwners remembers, per session id, the session object
+	// its sessionPeerAddrs entry was bound under, so a reused id is
+	// told apart from the session that still holds it
+	// (conn.go bindSessionRoute).
+	sessionRouteOwners sync.Map
+
+	// routeBindMu serialises the session-route bindings with the
+	// per-connection session counts they keep (conn.go
+	// bindSessionRoute, unbindSessionRoute).
+	routeBindMu sync.Mutex
+
+	// tcpListener accepts the inbound TCP connections when
+	// Config.TCP.Incoming is set; nil otherwise. tcpServeDone closes
+	// when its accept loop returned.
+	tcpListener  *tcp.Listener
+	tcpServeDone chan struct{}
+
+	// reportExchangeOwner maps the bridge-initiated exchange an ongoing
+	// subscription report currently rides ([mrp.ExchangeKey] with
+	// Initiator=true, the bridge's role) to the owning subscription ID,
+	// so the peer's IM StatusResponse on that exchange can be attributed
+	// back to the subscription. subReportExchange is the reverse map
+	// (subID → key) that keeps the table at one entry per live
+	// subscription: a new report replaces the previous exchange, and
+	// every reap path drops both halves. matter.js keeps the same
+	// association as ServerSubscription.#currentSendExchange.
+	//
+	// map[mrp.ExchangeKey]uint32 / map[uint32]mrp.ExchangeKey
+	reportExchangeOwner sync.Map
+	subReportExchange   sync.Map
+	// reportExchangeOrigins holds, per report exchange in
+	// reportExchangeOwner, when it was opened and the counter of its first
+	// message (map[mrp.ExchangeKey]reportExchangeOrigin) — what the
+	// peer-loss path needs when that message is never acknowledged
+	// (ackpump.go tickOutboundReliable). Kept and dropped with the two
+	// maps above.
+	reportExchangeOrigins sync.Map
+
+	// resumption holds subscription persistence and the re-establishment
+	// of former subscriptions after a restart (docs/adr/0008). See
+	// subscription_persistence.go and subscription_reestablish.go.
+	resumption resumptionState
+
+	// bdx routes the BDX exchanges peers open to the attached responder
+	// (bdx_responder.go).
+	bdx bdxRouting
+
+	// chunkStatusResponseTimeoutOverride pins the per-chunk
+	// StatusResponse wait bound ([Bridge.chunkStatusResponseTimeout])
+	// for tests that must not sit through the derived MRP worst case;
+	// zero (production) derives it.
+	chunkStatusResponseTimeoutOverride time.Duration
+}
+
+// New constructs a Bridge. The snapshotter is required; when advertiser
+// is nil the bridge falls back to [mdns.NewNoop], useful for tests and
+// headless boot phases. When logger is nil the bridge uses
+// [slog.Default].
+//
+// It takes no [endpoint.Store]: the topology arrives fully assembled
+// from snap, so the bridge has nothing to look up. A host still needs a
+// store — to build that topology — but it passes it to its assembler,
+// not here.
+//
+// New does NOT touch the network — call [Start] for that.
+func New(snap Snapshotter, advertiser mdns.Advertiser, cfg Config, logger *slog.Logger) (*Bridge, error) {
+	if snap == nil {
+		return nil, errors.New("bridge: snapshotter is required")
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if cfg.AdvertiseTimeout == 0 {
+		cfg.AdvertiseTimeout = 5 * time.Second
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if advertiser == nil {
+		advertiser = mdns.NewNoop()
+	}
+
+	br := &Bridge{
+		clock:          clock.Or(cfg.Clock),
+		cfg:            cfg,
+		snapshotter:    snap,
+		logger:         logger.With(slog.String("subsystem", "matter.bridge")),
+		advertiser:     advertiser,
+		sessions:       noopSessionLookup{},
+		paseHandler:    noopPaseHandler{},
+		caseHandler:    noopCaseHandler{},
+		ackHandler:     noopAckHandler{},
+		groupMessaging: noopGroupMessaging{},
+		eventLog:       im.NewEventLog(),
+		sigma1Replied:  make(map[uint16][32]byte),
+	}
+	br.eventLog.SetClock(br.clock)
+	return br, nil
+}
+
+// Start brings the bridge online: assembles the initial topology,
+// constructs the dispatcher, opens the UDP listener, and publishes
+// the operational mDNS record (when the topology has at least one
+// fabric — for v1.1 GA the operational record is emitted
+// unconditionally; commissioning-window logic lands in v1.1.x).
+//
+// Start blocks only on the synchronous setup steps; the receive loop
+// runs in a background goroutine. Returns immediately when the
+// listener is bound and the goroutine is running. Cancel ctx (or
+// call [Stop]) to tear everything down.
+//
+// Calling Start a second time on the same instance returns
+// [ErrAlreadyStarted].
+//
+//nolint:contextcheck // serve/ack-pump goroutines run in a fresh context torn down explicitly via the stored serveCancel (Stop); rooting them in the caller ctx would race listener teardown
+func (b *Bridge) Start(ctx context.Context) error {
+	// Claim the started flag atomically so two concurrent Starts
+	// can't both pass the check + race ahead to bind the same UDP
+	// port. If any downstream step fails, the deferred reset gives
+	// the caller a chance to retry without a stale flag blocking it.
+	if !b.startClaim.CompareAndSwap(false, true) {
+		return ErrAlreadyStarted
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.startClaim.Store(false)
+		}
+	}()
+
+	// Access control is NOT checked here. The daemon this module was
+	// extracted from attaches its session lookup after Start returns, which
+	// is a legitimate order the bridge supports — so a start-time check
+	// refuses correct wiring while still missing anything attached later.
+	// The question is asked where it is answered instead, in
+	// resolveSessionFabric: a session whose fabric cannot be named resolves
+	// to endpoint.FabricIndexUnresolvable rather than to 0, and CheckACL
+	// denies that instead of reading it as commissioning traffic.
+
+	// --- Topology assembly ---
+	if err := b.reassembleLocked(ctx); err != nil {
+		return fmt.Errorf("bridge: initial topology: %w", err)
+	}
+
+	// --- UDP listener, and the TCP listener on its port ---
+	listener, tcpListener, err := b.openTransports()
+	if err != nil {
+		return fmt.Errorf("bridge: udp: %w", err)
+	}
+	// A recovered panic counts in the listener and, through the hook, in
+	// the attached metrics port (panics.recovered).
+	listener.OnPanicRecovered(b.panicRecovered)
+	if tcpListener != nil {
+		tcpListener.OnPanicRecovered(b.panicRecovered)
+	}
+
+	// The previous run's subscriptions become the former ones before any
+	// subscription of this run can be established — the serve loop below
+	// is what admits the first — and only once nothing can fail Start any
+	// more, so a failed Start leaves the store untouched. Mirrors matter.js
+	// ServerNetworkRuntime running SubscriptionsServer.beginRun ahead of
+	// installing the InteractionServer.
+	b.beginSubscriptionRun()
+
+	serveCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := listener.ServeOrdered(serveCtx, sessionOrderKey, b.handleOrderedDatagram); err != nil {
+			// Closed-listener errors during shutdown are expected; log
+			// at debug level. Real bind / IO errors come through
+			// before serveCancel fires, so they remain at warn.
+			b.logger.Debug("matter.udp.serve.exit", slog.Any("err", err))
+		}
+	}()
+
+	// The TCP accept loop runs under the same context: Stop's cancel
+	// ends both. Every message goes through the transport-neutral
+	// receive entry; a dropped connection evicts its sessions.
+	var tcpDone chan struct{}
+	if tcpListener != nil {
+		tcpDone = make(chan struct{})
+		go func() {
+			defer close(tcpDone)
+			if err := tcpListener.Serve(serveCtx, b.handleTCPMessage, b.handleTCPClose); err != nil {
+				b.logger.Debug("matter.tcp.serve.exit", slog.Any("err", err))
+			}
+		}()
+	}
+
+	b.mu.Lock()
+	b.listener = listener
+	b.tcpListener = tcpListener
+	b.tcpServeDone = tcpDone
+	b.serveCancel = cancel
+	b.serveDone = done
+	b.handlerCtx = serveCtx
+	b.started = true
+	committed = true
+	// Spawn the ACK pump only when an AckTracker has been wired
+	// (daemon's [Bridge.AttachAckTracker] call). Test setups that
+	// skip the wiring leave the pump dormant, which is fine — the
+	// bridge still answers individual datagrams; peers just see
+	// retransmits instead of timely standalone ACKs.
+	pumpTracker := b.ackTracker
+	b.mu.Unlock()
+	if pumpTracker != nil {
+		pumpCtx, pumpCancel := context.WithCancel(context.Background())
+		pumpDone := make(chan struct{})
+		go func() {
+			defer close(pumpDone)
+			b.runAckPump(pumpCtx)
+		}()
+		b.mu.Lock()
+		b.pumpCancel = pumpCancel
+		b.pumpDone = pumpDone
+		b.mu.Unlock()
+	}
+
+	// Join the multicast group of every group with a member endpoint, and
+	// follow membership changes from here on (ServerGroupNetworking).
+	b.startGroupNetworking(listener)
+
+	b.logger.Info(
+		"matter.bridge.started",
+		slog.String("listen", listener.LocalAddr().String()),
+		slog.Int("endpoints", b.endpointCount()),
+	)
+	if tcpListener != nil {
+		b.logger.Info("matter.tcp.listening",
+			slog.String("listen", tcpListener.Addr().String()),
+			slog.Bool("incoming", b.cfg.TCP.Incoming),
+			slog.Bool("outgoing", b.cfg.TCP.Outgoing))
+	}
+
+	// --- mDNS advertise ---
+	if err := b.publishOperationalRecord(ctx); err != nil {
+		// Advertise failure is non-fatal — the bridge is live and a
+		// commissioner can still find it via direct addressing. Log
+		// loudly so operators know to investigate.
+		b.logger.Warn("matter.mdns.publish",
+			slog.Any("err", err),
+			slog.String("hint", "bridge is operational; commissioners may need a direct address until DNS-SD recovers"))
+	}
+
+	return nil
+}
+
+// Reassemble re-runs the topology assembly against a fresh snapshot.
+// Call after the model registry sees changes (device added / removed,
+// channel configuration changed, …). The new topology and a fresh
+// dispatcher swap in atomically so in-flight IM dispatches see a
+// consistent view at every point.
+//
+// Returns [ErrNotStarted] when the bridge has not been [Start]ed.
+func (b *Bridge) Reassemble(ctx context.Context) error {
+	b.mu.RLock()
+	started := b.started
+	b.mu.RUnlock()
+	if !started {
+		return ErrNotStarted
+	}
+	return b.reassembleLocked(ctx)
+}
+
+// reassembleLocked is the shared implementation behind initial
+// assembly (Start) and re-assembly (Reassemble). The locking is
+// intentionally narrow — the snapshot+assemble work happens off-lock,
+// and only the swap into b.topology / b.dispatcher takes the write
+// lock. Concurrent Reassembles serialise harmlessly: each finishes
+// independently, and the last writer wins (subsequent reads see one
+// of the two assembled topologies, never a torn intermediate).
+func (b *Bridge) reassembleLocked(ctx context.Context) error { //nolint:gocognit,gocyclo,funlen // single-purpose bridge topology reassembly with many endpoint/cluster branches
+	topology, err := b.snapshotter(ctx)
+	if err != nil {
+		return fmt.Errorf("bridge: assemble: %w", err)
+	}
+	// A nil topology would surface much later as a nil dereference deep
+	// in the dispatcher, on whichever commissioner request arrived first.
+	// Fail where the mistake was made instead.
+	if topology == nil {
+		return errors.New("bridge: snapshotter returned a nil topology")
+	}
+	// Reattach the daemon-supplied root cluster servers to the fresh
+	// root endpoint so reads on endpoint 0 (BasicInformation,
+	// GeneralCommissioning, OperationalCredentials, …) keep resolving
+	// after a Reassemble. Without this every Reassemble would clear
+	// the root attribute surface and any in-flight commissioning
+	// would fall through to UnsupportedCluster.
+	//
+	// Both sets are read under one lock so the fresh topology cannot mix
+	// a root set from before an [Bridge.AttachRootClusters] with an
+	// aggregator set from after the paired
+	// [Bridge.AttachAggregatorClusters].
+	b.mu.RLock()
+	rootClusters := append([]contract.ClusterServer(nil), b.rootClusters...)
+	aggregatorClusters := append([]contract.ClusterServer(nil), b.aggregatorClusters...)
+	b.mu.RUnlock()
+	if root := topology.FindByID(0); root != nil && len(rootClusters) > 0 {
+		root.PublishClusterServers(rootClusters)
+	}
+	// Reattach the daemon-supplied Aggregator cluster servers to the
+	// fresh EP 1 so reads on endpoint 1 (Descriptor) keep resolving
+	// after a Reassemble.
+	if agg := topology.FindByID(1); agg != nil && len(aggregatorClusters) > 0 {
+		agg.PublishClusterServers(aggregatorClusters)
+	}
+	if err := b.validateDeviceTypes(topology); err != nil {
+		return fmt.Errorf("bridge: assemble: %w", err)
+	}
+	dispatcher := endpoint.NewTopologyDispatcher(topology)
+	// Wire ACL enforcement onto the fresh dispatcher (Matter §9.10). A nil
+	// lister leaves CheckACL denying every operational request — production
+	// daemons attach a store-backed lister via AttachACLLister.
+	b.mu.RLock()
+	aclLister := b.aclLister
+	auxACL := b.auxACL
+	b.mu.RUnlock()
+	dispatcher.SetACLLister(aclLister)
+	dispatcher.SetAuxiliaryACL(auxACL)
+
+	// Wire MatterEventReceiver-aware cluster servers so they can fire
+	// events through the bridge's event emitter pipeline. The
+	// materialised cluster slice is the authoritative set; walk every
+	// endpoint (root + bridged) and inject ourselves as the emitter
+	// on each receiver. Sources that implement the model-side wiring
+	// helper (the per-channel button group's WireMatterSwitchHandler)
+	// are subscribed to the cluster's Fire* surface so HM-pushed press
+	// events flow through to subscribed Matter commissioners.
+	//
+	// Each wiring below registers an update hook on the underlying
+	// press DP(s). The PREVIOUS topology's hooks are exchanged and
+	// drained inside the swap section further down (under b.mu), not
+	// here: two concurrent reassembles both wire fresh hooks off-lock,
+	// and only the swap decides whose list survives — draining the
+	// swapped-out list there guarantees every superseded hook set is
+	// torn down exactly once (the loser's hooks are removed by the
+	// winner's swap), so no stale hook keeps firing through its old
+	// cluster instance and no physical press emits duplicate events.
+	var switchUnsubs []func()
+	for _, ep := range topology.Endpoints {
+		if ep == nil {
+			continue
+		}
+		// Root endpoint carries singleton clusters (BasicInformation,
+		// GeneralDiagnostics, AccessControl) that emit StartUp /
+		// ShutDown / BootReason / AccessControlEntryChanged events.
+		// Bridged endpoints carry per-device clusters (GenericSwitch,
+		// BridgedDeviceBasicInformation) that emit press / Reachable
+		// events.
+		//
+		// ClusterServers resolves all three cases: the published set on
+		// the root / aggregator, the materialised set everywhere else.
+		for _, srv := range endpoint.ClusterServers(ep) {
+			recv, ok := srv.(contract.EventReceiver)
+			if !ok {
+				continue
+			}
+			recv.SetMatterEventEmitter(b)
+			if endpointSetter, ok := srv.(matterEndpointReceiver); ok {
+				endpointSetter.SetEndpoint(ep.ID)
+			}
+			// If the cluster server exposes the GenericSwitch Fire*
+			// surface and the endpoint's measurement source implements
+			// the model-side wiring helper, subscribe so HM press
+			// updates fan out as Matter events. The unsubscribe is
+			// retained so the next reassemble tears the hook down.
+			if !ep.IsRoot() {
+				if emitter, ok := srv.(contract.SwitchEventEmitter); ok {
+					if subscriber, ok := ep.Measurement.(matterSwitchSubscribable); ok {
+						switchUnsubs = append(switchUnsubs, subscriber.WireMatterSwitchHandler(emitter))
+					}
+				}
+				// A source that reports positions instead of gestures gets
+				// the server's position input (cluster/switch), with the
+				// same teardown on the next reassemble.
+				if sink, ok := srv.(contract.SwitchPositionSink); ok {
+					if reporter, ok := ep.Measurement.(matterSwitchPositionReporter); ok {
+						switchUnsubs = append(switchUnsubs, reporter.WireMatterSwitchPositions(sink))
+					}
+				}
+			}
+		}
+	}
+
+	b.mu.Lock()
+	prevTopology := b.topology
+	b.topology = topology
+	b.dispatcher = dispatcher
+	staleSwitchUnsubs := b.switchUnsubscribers
+	b.switchUnsubscribers = switchUnsubs
+	b.wireMeasurementListenersLocked()
+	hook := b.onReassembled
+	b.mu.Unlock()
+
+	// Drain the swapped-out press-DP hooks now that the new topology
+	// is live. Doing this after the swap (instead of before wiring)
+	// keeps concurrent reassembles safe: whichever swap runs last
+	// drains its predecessor's list, so superseded hooks never leak
+	// and never double-fire.
+	for _, unsub := range staleSwitchUnsubs {
+		if unsub != nil {
+			unsub()
+		}
+	}
+
+	// A server the new topology no longer carries stops whatever it runs
+	// on its own (a transition), as matter.js closes a removed endpoint's
+	// behaviors.
+	if prevTopology != nil {
+		keep := map[contract.ClusterQuiescer]bool{}
+		for _, q := range quiescers(topology) {
+			keep[q] = true
+		}
+		quiesceServers(prevTopology, keep)
+	}
+
+	// Reap subscriptions for endpoints that no longer exist in the new
+	// topology. Mirrors matter.js packages/node/src/node/ServerNode.ts
+	// / BridgedDeviceBasicInformation lifecycle where removing an endpoint
+	// tears down its active subscriptions via
+	// `endpoint.lifecycle.remove()` →
+	// packages/node/src/node/server/ServerSubscription.ts close().
+	if prevTopology != nil {
+		newIDs := make(map[uint16]bool, len(topology.Endpoints))
+		for _, ep := range topology.Endpoints {
+			if ep != nil {
+				newIDs[ep.ID] = true
+			}
+		}
+		if m := b.subscriptionManagerLocked(); m != nil {
+			for _, ep := range prevTopology.Endpoints {
+				if ep == nil || newIDs[ep.ID] {
+					continue
+				}
+				if reaped := m.CloseEndpoint(ep.ID); reaped > 0 {
+					b.logger.Info("matter.bridge.reassemble.endpoint_removed",
+						slog.Int("endpoint", int(ep.ID)),
+						slog.Int("subscriptions_reaped", reaped))
+				}
+			}
+		}
+	}
+
+	// Notify active subscribers that Descriptor.PartsList has changed
+	// on both the Root (EP 0) and Aggregator (EP 1) endpoints. Mirrors
+	// matter.js packages/node/src/behaviors/descriptor/
+	// DescriptorServer.ts:27 — `this.reactTo(this.agent.get(IndexBehavior)
+	// .events.change, this.#updatePartsList)` which writes
+	// `this.state.partsList = numbers` on every topology mutation and
+	// the reactive state engine automatically marks the attribute dirty
+	// for all active subscriptions.
+	//
+	// In go-fabric the state is not reactive (Go structs have no
+	// observable fields), so we call OnAttributeChanged explicitly after
+	// the topology swap. The manager propagates the dirty mark to every
+	// wildcard or concrete subscription that covers
+	// (endpoint, 0x001D, 0x0003); the next Tick flushes the report.
+	// Covers both the ADD case (new endpoint appeared) and the REMOVE case
+	// (endpoint vanished) — any topology change triggers the notification.
+	// chip equivalent: src/app/clusters/descriptor/descriptor.cpp +
+	// emberAfSetDynamicEndpoint which calls
+	// MatterReportingAttributeChangeCallback for Descriptor.PartsList.
+	if m := b.subscriptionManagerLocked(); m != nil {
+		for _, epID := range []uint16{0, 1} {
+			m.OnAttributeChanged(im.ConcreteAttributePath{
+				Endpoint:     epID,
+				Cluster:      0x001D, // Descriptor
+				Attribute:    0x0003, // PartsList
+				HasEndpoint:  true,
+				HasCluster:   true,
+				HasAttribute: true,
+			})
+		}
+	}
+
+	// An endpoint the new topology adds announces every attribute of its
+	// clusters as changed, so a subscription that covers it reports the
+	// endpoint's data, not only the PartsList that names it. Mirrors
+	// matter.js packages/node/src/node/integration/ProtocolService.ts:252-287
+	// (addCluster: "Cluster added, emit all attributes as changed", the
+	// readable attributes without changes-omitted ones — OnAttributeChanged
+	// drops those).
+	if prevTopology != nil {
+		b.announceAddedEndpoints(ctx, prevTopology, topology, dispatcher)
+	}
+
+	// Topology.Bridged() is the authoritative bridged set: the assembler
+	// always seeds root (EP 0) AND aggregator (EP 1), so any arithmetic
+	// on len(Endpoints) drifts the moment a structural tier is added or
+	// removed. The count leaves the daemon as the SPA-facing
+	// `matter.endpoint_assembled` payload, so an off-by-one shows up as
+	// a bridged device that does not exist.
+	count := len(topology.Bridged())
+	b.logger.Info("matter.bridge.reassembled",
+		slog.Int("bridged_endpoints", count),
+		slog.Int("total_endpoints", len(topology.Endpoints)))
+
+	if hook != nil {
+		hook(count)
+	}
+	return nil
+}
+
+// announceAddedEndpoints marks every attribute of each endpoint in next
+// but not in prev changed on the subscription manager — see the call in
+// reassembleLocked.
+func (b *Bridge) announceAddedEndpoints(ctx context.Context, prev, next *endpoint.Topology, dispatcher im.Dispatcher) {
+	m := b.subscriptionManagerLocked()
+	if m == nil || dispatcher == nil {
+		return
+	}
+	known := make(map[uint16]bool, len(prev.Endpoints))
+	for _, ep := range prev.Endpoints {
+		if ep != nil {
+			known[ep.ID] = true
+		}
+	}
+	for _, ep := range next.Endpoints {
+		if ep == nil || known[ep.ID] {
+			continue
+		}
+		for _, rr := range dispatcher.Read(ctx, im.ConcreteAttributePath{Endpoint: ep.ID, HasEndpoint: true}) {
+			if rr.Status == im.StatusSuccess {
+				m.OnAttributeChanged(rr.Path)
+			}
+		}
+	}
+}
+
+// SetOnReassembled wires the post-Reassemble hook. The bridge calls
+// the supplied closure with the freshly-assembled bridged-endpoint
+// count (excluding the root and the aggregator) after every successful
+// reassembly — initial Start, manual Reassemble, and any
+// allowlist-driven re-build.
+// Pass nil to detach.
+func (b *Bridge) SetOnReassembled(fn func(endpointCount int)) {
+	b.mu.Lock()
+	b.onReassembled = fn
+	b.mu.Unlock()
+}
+
+// matterEndpointReceiver is the optional capability a cluster server
+// implements to learn the endpoint id it lives on. Required for any
+// cluster that emits events (the event payload carries the endpoint
+// id as the routing key for subscribers). Today: BasicInformation,
+// GeneralDiagnostics, AccessControl, BridgedDeviceBasicInformation.
+type matterEndpointReceiver interface {
+	SetEndpoint(uint16)
+}
+
+// matterSwitchSubscribable is the model-side surface of a press
+// source (the per-channel [generic.ButtonGroup], or a lone Button /
+// Action DP) that translates its CCU press updates into Matter §1.13
+// switch events.
+//
+// The parameter names [contract.SwitchEventEmitter] — the shared
+// port contract, which the model's own method signature names too (as
+// an alias). That sharing is the whole point: Go interface
+// satisfaction requires identical parameter types, so re-declaring an
+// emitter interface here, however faithful a copy, could never be
+// satisfied by the model types' method set. The assertion in the
+// reassemble wiring would then silently never match and no press
+// event would reach a commissioner — no compile error, no runtime
+// error, just a bridge that never reports a button. The behavioural
+// guard against that is
+// tests/contract/wiring_pins/matter_switch_press_wiring_test.go.
+//
+// The returned unsubscribe closure is retained in
+// [Bridge.switchUnsubscribers] and drained on the next reassemble.
+type matterSwitchSubscribable interface {
+	WireMatterSwitchHandler(contract.SwitchEventEmitter) func()
+}
+
+// matterSwitchPositionReporter is the model-side surface of a switch source
+// that knows its positions rather than its gestures: at every reassembly it
+// is handed the Switch server's position input ([contract.SwitchPositionSink],
+// cluster/switch.Server — matter.js SwitchServer.ts's rawPosition and
+// currentPosition) and reports each position there. The parameter names
+// the shared contract type for the reason [matterSwitchSubscribable] gives.
+//
+// The returned closure detaches the sink; it is retained in
+// [Bridge.switchUnsubscribers] and drained on the next reassemble, so a
+// source never reports into the server of a superseded topology.
+type matterSwitchPositionReporter interface {
+	WireMatterSwitchPositions(contract.SwitchPositionSink) func()
+}
+
+// SetOnFabricAdded wires the post-AddNOC hook. The bridge does not
+// install fabrics itself — the OperationalCredentials cluster does —
+// but the OpCreds wiring inside the daemon delegates here so a
+// downstream listener (typically the WS event publisher) can fan the
+// event out without taking a direct dependency on the cluster.
+// Pass nil to detach.
+func (b *Bridge) SetOnFabricAdded(fn func(fabricIndex uint8)) {
+	b.mu.Lock()
+	b.onFabricAdded = fn
+	b.mu.Unlock()
+}
+
+// EmitFabricAdded is the bridge-side dispatch helper the
+// OperationalCredentials cluster's `OnFabricInstalled` closure calls
+// on a successful AddNOC. Forwards to whatever closure the daemon
+// wired via [SetOnFabricAdded]; nil-safe.
+func (b *Bridge) EmitFabricAdded(fabricIndex uint8) {
+	b.mu.RLock()
+	hook := b.onFabricAdded
+	b.mu.RUnlock()
+	if hook != nil {
+		hook(fabricIndex)
+	}
+}
+
+// SetOnFabricRemoved wires the post-RemoveFabric hook. Mirrors
+// [SetOnFabricAdded]'s nil-safe semantics. Used by the daemon's
+// WS-event publisher; the operational + subscription manager
+// cleanup runs separately on [core.OperationalCredentials.SetOnFabricRemoved].
+func (b *Bridge) SetOnFabricRemoved(fn func(fabricIndex uint8)) {
+	b.mu.Lock()
+	b.onFabricRemoved = fn
+	b.mu.Unlock()
+}
+
+// fabricRemovalObserver is the optional capability of a device's cluster
+// server to drop what it holds for a removed fabric's peers
+// (thermo.ThermostatServer: its atomic writes).
+type fabricRemovalObserver interface {
+	MatterFabricRemoved(fabricIndex uint8)
+}
+
+// fabricSessionCloser is the optional capability of a [SessionRegistry]
+// to close every session of one fabric (operational.Manager.CloseFabric).
+type fabricSessionCloser interface {
+	CloseFabric(fabricIndex uint8)
+}
+
+// fabricSessionExceptCloser is the optional capability of a
+// [SessionRegistry] to close every session of one fabric but one
+// (operational.Manager.CloseFabricExcept).
+type fabricSessionExceptCloser interface {
+	CloseFabricExcept(fabricIndex uint8, exceptSessionID uint16)
+}
+
+// EmitFabricRemovedContext is [Bridge.EmitFabricRemoved] for a removal
+// the host learns about inside the RemoveFabric command (ctx is the
+// command's context): it also ends every secure session of the removed
+// fabric. Every session but the one carrying the command is told with a
+// CloseSession and closed at once; the invoking session, which must still
+// carry the NOCResponse, is closed once the command's response is out,
+// without a CloseSession. Outside a command every session of the fabric
+// is told and closed at once. Without the close a controller whose fabric
+// is gone kept being answered on it (TC-CADMIN-1.15 step 12). Needs a
+// [SessionRegistry] that can close by fabric (the operational manager
+// does).
+//
+// Mirrors matter.js packages/protocol/src/fabric/Fabric.ts:423-432
+// `leave(currentExchange)` (OperationalCredentialsServer.ts:425
+// `fabric.leave(this.context.exchange)`): each session of the fabric runs
+// `initiateClose` — a session without active exchanges closes at once and
+// its close emits gracefulClose (NodeSession.ts:384-393), which the
+// ExchangeManager answers with a CloseSession on a fresh exchange
+// (ExchangeManager.ts:693, :716-726 #sendCloseSession); the session of the
+// current exchange defers its close until that exchange ends
+// (NodeSession.ts:337-347, Session.ts:292-308). `delete` → `#closeSessions`
+// (Fabric.ts:440-465) then force-closes what is left with the current
+// exchange: `NodeSession.initiateForceClose` marks the session peer-lost
+// (NodeSession.ts:349-352), so the deferred close of the invoking session
+// emits no gracefulClose — it closes after its exchange without a
+// CloseSession.
+func (b *Bridge) EmitFabricRemovedContext(ctx context.Context, fabricIndex uint8) {
+	b.emitFabricRemoved(ctx, fabricIndex)
+	b.mu.RLock()
+	reg := b.sessionRegistry
+	b.mu.RUnlock()
+	closer, ok := reg.(fabricSessionCloser)
+	if !ok {
+		return
+	}
+	invoking := mattercore.InvokeSessionIDFromContext(ctx)
+	b.closeFabricSessionsGracefully(reg, fabricIndex, invoking)
+	closeNow := func() { closer.CloseFabric(fabricIndex) }
+	if !im.DeferAfterResponse(ctx, closeNow) {
+		closeNow()
+	}
+}
+
+// CloseFabricSessionsExcept ends every secure session of fabricIndex but
+// exceptSessionID (0: none is kept), telling each peer with a
+// CloseSession before its keys go. The host calls it after UpdateNOC
+// rotated the fabric's operational identity, with the session that
+// carried the command as exceptSessionID so the NOCResponse still
+// reaches the wire. Needs a [SessionRegistry] that can close a fabric but
+// one session (operational.Manager.CloseFabricExcept); without one it
+// does nothing.
+//
+// Mirrors matter.js packages/protocol/src/fabric/Fabric.ts:408-415
+// `replaced(currentExchange)` (OperationalCredentialsServer.ts:373): each
+// session of the fabric runs `initiateClose`, whose close emits
+// gracefulClose and so a CloseSession (NodeSession.ts:384-393,
+// ExchangeManager.ts:693, :716-726), before `initiateForceClose`. The
+// invoking session is kept open here, where matter.js closes it after its
+// exchange without a CloseSession (the force close marks it peer-lost,
+// NodeSession.ts:349-352); keeping it is the existing rule of
+// operational.Manager.CloseFabricExcept, which this does not change.
+func (b *Bridge) CloseFabricSessionsExcept(fabricIndex uint8, exceptSessionID uint16) {
+	b.mu.RLock()
+	reg := b.sessionRegistry
+	b.mu.RUnlock()
+	closer, ok := reg.(fabricSessionExceptCloser)
+	if !ok {
+		return
+	}
+	b.notifyFabricSessionsClosing(fabricIndex, exceptSessionID)
+	closer.CloseFabricExcept(fabricIndex, exceptSessionID)
+}
+
+// CloseFabricSessionsAfterUpdate is the session teardown of UpdateNOC:
+// every other session of fabricIndex is told with a CloseSession and
+// closed at once ([Bridge.CloseFabricSessionsExcept]), and the session
+// that carried UpdateNOC — named by ctx — is closed after its response,
+// without a CloseSession. Mirrors matter.js Fabric.replaced
+// (Fabric.ts:408-415): every session of the fabric runs
+// initiateForceClose, the invoking one included, which closes once its
+// exchange ends and, marked peer-lost, sends nothing
+// (NodeSession.ts:349-352). The controller reconnects with CASE under the
+// new NOC.
+func (b *Bridge) CloseFabricSessionsAfterUpdate(ctx context.Context, fabricIndex uint8) {
+	invoking := mattercore.InvokeSessionIDFromContext(ctx)
+	b.CloseFabricSessionsExcept(fabricIndex, invoking)
+	if invoking == 0 {
+		return
+	}
+	b.mu.RLock()
+	reg := b.sessionRegistry
+	b.mu.RUnlock()
+	if reg == nil {
+		return
+	}
+	closeNow := func() { _ = reg.Close(invoking) }
+	if !im.DeferAfterResponse(ctx, closeNow) {
+		closeNow()
+	}
+}
+
+// closeFabricSessionsGracefully tells every live session of fabricIndex
+// but invoking with a CloseSession and, when the registry can, closes
+// them at once; without that capability they close with the rest of the
+// fabric in the caller's CloseFabric.
+func (b *Bridge) closeFabricSessionsGracefully(reg SessionRegistry, fabricIndex uint8, invoking uint16) {
+	b.notifyFabricSessionsClosing(fabricIndex, invoking)
+	if invoking == 0 {
+		return // the caller's CloseFabric closes them all at once
+	}
+	if closer, ok := reg.(fabricSessionExceptCloser); ok {
+		closer.CloseFabricExcept(fabricIndex, invoking)
+	}
+}
+
+// notifyFabricSessionsClosing sends a CloseSession on every live secure
+// session of fabricIndex the bridge has a route for, except
+// exceptSessionID, while its keys are still live. A session the bridge
+// never routed a message of has no address to tell; it closes silently.
+// The fabric of a session is read from the [SessionLookup]'s
+// [SessionFabricResolver]; without one nothing is sent.
+func (b *Bridge) notifyFabricSessionsClosing(fabricIndex uint8, exceptSessionID uint16) {
+	b.mu.RLock()
+	lookup := b.sessions
+	b.mu.RUnlock()
+	resolver, ok := lookup.(SessionFabricResolver)
+	if !ok || fabricIndex == 0 {
+		return
+	}
+	var sids []uint16
+	b.sessionPeerAddrs.Range(func(k, _ any) bool {
+		if sid, ok := k.(uint16); ok && sid != 0 && sid != exceptSessionID {
+			sids = append(sids, sid)
+		}
+		return true
+	})
+	slices.Sort(sids)
+	for _, sid := range sids {
+		if fi, known := resolver.FabricFor(sid); !known || fi != fabricIndex {
+			continue
+		}
+		sess, live := lookup.Lookup(sid)
+		if !live || sess == nil {
+			continue
+		}
+		b.sendCloseSessionReport(sid, sess)
+	}
+}
+
+// EmitFabricRemoved is the bridge-side dispatch helper the daemon
+// invokes inside the [core.OperationalCredentials.SetOnFabricRemoved]
+// closure. Forwards to whatever closure the daemon wired via
+// [SetOnFabricRemoved]; nil-safe.
+func (b *Bridge) EmitFabricRemoved(fabricIndex uint8) {
+	b.emitFabricRemoved(context.Background(), fabricIndex)
+}
+
+// emitFabricRemoved is [Bridge.EmitFabricRemoved] under ctx, which bounds
+// the persisted-subscription cleanup (its cancellation does not: the
+// cleanup outlives the command that removed the fabric).
+func (b *Bridge) emitFabricRemoved(ctx context.Context, fabricIndex uint8) {
+	// A removed fabric's subscriptions can never be re-established.
+	b.forgetFabricSubscriptions(ctx, fabricIndex)
+	// A window it opened no longer has an admin fabric.
+	if win := b.CommissioningWindow(); win != nil {
+		win.FabricRemoved(fabricIndex)
+	}
+	// Its groups go with it: keys, group table, reception state and the
+	// multicast memberships only it used.
+	b.groupMessagingPort().ForgetFabric(fabricIndex)
+	// And its scenes (fabric-scoped scene table entries).
+	if topo := b.Topology(); topo != nil {
+		for _, ep := range topo.Endpoints {
+			if ep != nil && !ep.IsRoot() && !ep.IsAggregator() {
+				ep.ForgetFabricScenes(fabricIndex) // parts included
+				// And the state a device's cluster server keeps for the
+				// fabric's peers: the Thermostat's atomic writes (matter.js
+				// AtomicWriteHandler observes FabricManager.events.deleting,
+				// packages/node/src/behaviors/thermostat/AtomicWriteHandler.ts:75,
+				// :378-388 at 862ad75f).
+				for _, srv := range endpoint.ClusterServers(ep) {
+					if o, ok := srv.(fabricRemovalObserver); ok {
+						o.MatterFabricRemoved(fabricIndex)
+					}
+				}
+			}
+		}
+	}
+	b.mu.RLock()
+	hook := b.onFabricRemoved
+	b.mu.RUnlock()
+	if hook != nil {
+		hook(fabricIndex)
+	}
+}
+
+// AttachACLLister wires the Matter ACL source the IM dispatcher enforces
+// against (Matter §9.10). Production daemons MUST pass a
+// `matter/store.Store`-backed lister so operational (CASE) reads / writes /
+// invokes are gated by the AccessControl cluster's stored entries; without
+// one the dispatcher's CheckACL denies every operational request, so a
+// bridge left unwired answers nothing rather than answering everything. The
+// lister is applied to the dispatcher on the next [Reassemble] and on every
+// subsequent rebuild.
+//
+// A setup that means to run without stored entries passes
+// [endpoint.UnenforcedACL].
+func (b *Bridge) AttachACLLister(l endpoint.ACLLister) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.aclLister = l
+	b.mu.Unlock()
+}
+
+// AttachAuxiliaryACL wires the auxiliary access control entries of the
+// AccessControl cluster's Auxiliary feature into the dispatcher's access
+// check: a group message is then evaluated against the stored entries plus
+// the auxiliary ones, and a Group entry without targets no longer reaches
+// endpoint 0. Pass the *groups.Manager the Groupcast server was built
+// with — the server turns the feature on in AccessControl, this port makes
+// the dispatcher enforce what that cluster reports. Applied on the next
+// [Reassemble]. nil (the default) keeps the feature off in the
+// dispatcher: a Groupcast auxiliary grant is then not honoured, so group
+// commands relying on it are dropped — fails closed, silently, since a
+// group message is never answered. Mirrors matter.js AccessControlServer
+// #applyFabricAcl installing `[...realAcl, ...auxiliary]` and
+// FabricAccessControl.auxiliaryFeatureEnabled.
+func (b *Bridge) AttachAuxiliaryACL(src endpoint.AuxiliaryACLLister) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.auxACL = src
+	b.mu.Unlock()
+}
+
+// Clock is the bridge's time source ([Config.Clock], or [clock.System]).
+func (b *Bridge) Clock() clock.Clock { return b.clk() }
+
+// clk is the bridge's clock; [clock.System] for a Bridge not built by
+// [New] (white-box tests).
+func (b *Bridge) clk() clock.Clock { return clock.Or(b.clock) }
+
+// AttachCommissioningWindow parks the bridge-side [CommissioningWindow]
+// tracker where [Bridge.CommissioningWindow] can hand it back. That is
+// the whole effect: no bridge path reads the field, and [Reassemble]
+// does not re-emit from it. Callers must therefore also attach the
+// AdministratorCommissioning cluster server (with the window as its
+// WindowController) to the root endpoint via [AttachRootClusters], and
+// drive the mDNS side through [Bridge.AnnounceCommissioning] /
+// [Bridge.WithdrawCommissioning], which take their parameters as
+// arguments rather than from this tracker.
+//
+// Pass nil to detach.
+func (b *Bridge) AttachCommissioningWindow(w *CommissioningWindow) {
+	if w != nil {
+		w.SetClock(b.clk())
+	}
+	b.mu.Lock()
+	b.commissioningWindow = w
+	roots := b.rootClusters
+	b.mu.Unlock()
+	wireCommissioned(roots, w)
+	if w != nil {
+		// A window that opens, times out, is revoked or ends with a
+		// commissioning changes WindowStatus, AdminFabricIndex and
+		// AdminVendorId; subscribers learn of it like of any attribute
+		// change (matter.js AdministratorCommissioningServer sets the
+		// state, whose $Changed reports it). TC-CADMIN-1.3 step 9 waits for
+		// WindowStatus to fall back to WindowNotOpen on its subscription.
+		w.setStateChanged(func() {
+			mgr := b.subscriptionManagerLocked()
+			if mgr == nil {
+				return
+			}
+			for _, attr := range []uint32{0x0000, 0x0001, 0x0002} {
+				mgr.OnAttributeChanged(im.ConcreteAttributePath{
+					Endpoint: 0, Cluster: administratorCommissioningClusterID, Attribute: attr,
+					HasEndpoint: true, HasCluster: true, HasAttribute: true,
+				})
+			}
+		})
+	}
+}
+
+// CommissioningWindow returns the attached window tracker or nil
+// when none was wired. Useful for tests + the daemon's
+// AdministratorCommissioning cluster construction.
+func (b *Bridge) CommissioningWindow() *CommissioningWindow {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.commissioningWindow
+}
+
+// AttachRootClusters wires the cluster servers the dispatcher answers
+// for endpoint 0. Pass nil to clear (root endpoint reverts to no
+// cluster servers — every read returns UnsupportedCluster). The
+// supplied slice is defensively copied; subsequent mutations by the
+// caller do not affect the bridge.
+//
+// Calling this after [Bridge.Start] swaps in the new servers on the
+// next [Bridge.Reassemble] *and* on the live topology immediately —
+// chip-tool that has already established a session and started
+// reading must see the cluster set without waiting for a topology
+// re-roll.
+func (b *Bridge) AttachRootClusters(servers []contract.ClusterServer) {
+	cp := append([]contract.ClusterServer(nil), servers...)
+	b.wireDeviceLoad(cp)
+	wireAdminEntryEvents(cp)
+	b.mu.Lock()
+	b.rootClusters = cp
+	window := b.commissioningWindow
+	if b.topology != nil {
+		if root := b.topology.FindByID(0); root != nil {
+			root.PublishClusterServers(cp)
+		}
+	}
+	b.mu.Unlock()
+	wireCommissioned(cp, window)
+}
+
+// PartsListProviderSetter is the duck-typed surface a root-endpoint
+// Descriptor cluster (`0:0x001D`) implements so the daemon can wire a
+// closure that returns the live bridged-endpoint set on every read.
+// Defined here (instead of importing the cluster/core package
+// directly) to avoid a bridge → core import cycle.
+type PartsListProviderSetter interface {
+	SetPartsListProvider(func() []uint16)
+}
+
+// AttachRootPartsListProvider walks the attached root clusters and
+// installs the live PartsList provider on the Descriptor cluster
+// (cluster ID 0x001D). Returns true when the provider was wired,
+// false when no Descriptor is mounted.
+func (b *Bridge) AttachRootPartsListProvider(provider func() []uint16) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, s := range b.rootClusters {
+		if s.MatterClusterID() == 0x001D {
+			if setter, ok := s.(PartsListProviderSetter); ok {
+				setter.SetPartsListProvider(provider)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AttachAggregatorClusters wires the cluster servers the dispatcher
+// answers for endpoint 1 (Aggregator). Bug C topology fix: matter.js's
+// bridge pattern always lands the Aggregator on its own endpoint with
+// Descriptor (mandatory) + optionally Identify. Apple Home walks
+// RootNode.PartsList → Aggregator → Aggregator.PartsList → bridged
+// devices; without a dedicated Aggregator endpoint the HAP service
+// mapper renders the bridge as empty.
+//
+// Pass nil to clear. Calling this after [Bridge.Start] swaps in the
+// new servers on the next [Bridge.Reassemble] and on the live topology
+// immediately.
+func (b *Bridge) AttachAggregatorClusters(servers []contract.ClusterServer) {
+	cp := append([]contract.ClusterServer(nil), servers...)
+	b.mu.Lock()
+	b.aggregatorClusters = cp
+	if b.topology != nil {
+		if agg := b.topology.FindByID(1); agg != nil {
+			agg.PublishClusterServers(cp)
+		}
+	}
+	b.mu.Unlock()
+}
+
+// AttachAggregatorPartsListProvider walks the attached aggregator
+// clusters and installs the live PartsList provider on the Aggregator's
+// Descriptor cluster (cluster ID 0x001D on endpoint 1). Returns true
+// when the provider was wired, false when no Descriptor is mounted on
+// the Aggregator.
+func (b *Bridge) AttachAggregatorPartsListProvider(provider func() []uint16) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, s := range b.aggregatorClusters {
+		if s.MatterClusterID() == 0x001D {
+			if setter, ok := s.(PartsListProviderSetter); ok {
+				setter.SetPartsListProvider(provider)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Stop tears down the bridge: gracefully closes every secure session
+// (best-effort CloseSession StatusReport per peer, capped by
+// [stopSessionCloseBudget]), closes the UDP listener, withdraws
+// every published mDNS record, and waits up to ctx's deadline for
+// the serve goroutine to exit. Idempotent — a second call is a
+// no-op. Safe to call after a failed [Start].
+func (b *Bridge) Stop(ctx context.Context) error {
+	// Session farewell FIRST, while the listener can still ship the
+	// CloseSession StatusReports — without it controllers keep stale
+	// CASE sessions and show the bridge unresponsive for minutes after
+	// a restart. Mirrors matter.js's shutdown ordering: sessions close
+	// gracefully (Session.ts:248 initiateClose → gracefulClose →
+	// ExchangeManager.ts:716-726 #sendCloseSession) before the transport
+	// is torn down (ServerNetworkRuntime.ts:410-447 stop()).
+	b.closeSecureSessionsForShutdown()
+	b.mu.Lock()
+	if !b.started {
+		b.mu.Unlock()
+		return nil
+	}
+	// Going offline loses the buffered events, as a real restart does; the
+	// numbering continues. Without this the priming report of a
+	// subscription re-established after Stop/Start replays the former
+	// run's events (matter.js #4594: EventsBehavior clears a volatile
+	// store when the node goes offline).
+	b.eventLog.DropBuffered()
+	listener := b.listener
+	tcpListener := b.tcpListener
+	tcpDone := b.tcpServeDone
+	cancel := b.serveCancel
+	done := b.serveDone
+	pumpCancel := b.pumpCancel
+	pumpDone := b.pumpDone
+	b.listener = nil
+	b.tcpListener = nil
+	b.tcpServeDone = nil
+	b.serveCancel = nil
+	b.serveDone = nil
+	b.handlerCtx = nil
+	b.pumpCancel = nil
+	b.pumpDone = nil
+	b.started = false
+	b.mu.Unlock()
+	// Release the start-claim so a subsequent [Bridge.Start] can
+	// re-arm. Keep this AFTER the b.mu critical section so a
+	// concurrent Start cannot CAS-claim before we've cleared the
+	// per-instance state above.
+	b.startClaim.Store(false)
+
+	// Leave the multicast groups while the socket is still open.
+	b.stopGroupNetworking()
+
+	// Cancel first so the serve loop unwinds; Close as belt-and-braces
+	// in case the listener wraps the context-cancel in its own way.
+	if cancel != nil {
+		cancel()
+	}
+	if pumpCancel != nil {
+		pumpCancel()
+	}
+	if listener != nil {
+		_ = listener.Close()
+	}
+	if tcpListener != nil {
+		_ = tcpListener.Close()
+	}
+	b.waitServeStopped(ctx, listener, tcpListener, done, tcpDone)
+	if pumpDone != nil {
+		// Give the pump its own bounded budget. If `ctx` already
+		// expired waiting for the serve loop, the pump still gets a
+		// fresh window — pumpCancel fired above so the goroutine
+		// should already be unwinding. Without this, a slow serve-
+		// loop teardown burns the entire ctx and the pump select
+		// falls through immediately while the goroutine is still
+		// alive — that's the leak the original "Same context" branch
+		// was hiding.
+		pumpStopCtx, pumpStopCancel := clock.WithTimeout(context.Background(), b.clk(), pumpStopGrace)
+		select {
+		case <-pumpDone:
+		case <-pumpStopCtx.Done():
+			b.logger.Warn("matter.bridge.stop.pump_timeout", slog.Duration("grace", pumpStopGrace))
+		}
+		pumpStopCancel()
+	}
+
+	// A session re-announce still running publishes on the advertiser;
+	// the serve context's cancel above ends it, and it is gone before the
+	// advertiser closes.
+	b.reannounces.Wait()
+	// A BDX responder (an OTA image transfer) runs under the handler
+	// context the cancel above ended; it is gone before Stop returns.
+	if !b.waitBDXResponders(ctx) {
+		b.logger.Warn("matter.bridge.stop.bdx_responder_timeout", slog.Any("err", ctx.Err()))
+	}
+
+	// Best-effort mDNS withdraw + close. Errors here are logged but
+	// don't block teardown — an mDNS that cannot be reached on shutdown
+	// is no worse than one that was never published.
+	if b.advertiser != nil {
+		active := b.advertiser.Active()
+		for i := range active {
+			svc := &active[i]
+			withdrawCtx, withdrawCancel := clock.WithTimeout(context.Background(), b.clk(), b.cfg.AdvertiseTimeout)
+			//nolint:contextcheck // shutdown path: mDNS withdraw must run on a fresh timeout ctx, not the cancelled serve ctx
+			if err := b.advertiser.Withdraw(withdrawCtx, svc.InstanceName, svc.ServiceType); err != nil {
+				b.logger.Debug("matter.mdns.withdraw",
+					slog.String("instance", svc.InstanceName),
+					slog.Any("err", err))
+			}
+			withdrawCancel()
+		}
+		if err := b.advertiser.Close(); err != nil {
+			b.logger.Debug("matter.mdns.close", slog.Any("err", err))
+		}
+	}
+
+	// A transition still running steps a device nobody can reach any
+	// more; stop it, as matter.js closes a behavior's transitions when the
+	// node goes offline (LevelControlServer / ColorControlServer
+	// [Symbol.asyncDispose]).
+	quiesceServers(b.Topology(), nil)
+
+	// The commissioning window's expiry timer goes with the bridge: no
+	// timer stays armed on its clock after Stop (ADR 0026 P5).
+	if w := b.CommissioningWindow(); w != nil {
+		w.stopTimer()
+	}
+
+	return nil
+}
+
+// waitServeStopped waits, bounded by ctx, for the UDP and TCP serve loops
+// to end and then for the handlers the UDP and TCP listeners dispatched
+// (the TCP one's connection readers and close notifications too), so no
+// cluster server or host port still runs once [Bridge.Stop] returns (the
+// handler context was cancelled before, so a handler that honours it
+// ends promptly).
+func (b *Bridge) waitServeStopped(ctx context.Context, listener *udp.Listener, tcpListener *tcp.Listener, done, tcpDone <-chan struct{}) {
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			b.logger.Warn("matter.bridge.stop.serve_timeout", slog.Any("err", ctx.Err()))
+		}
+	}
+	if listener != nil {
+		if err := listener.WaitIdle(ctx); err != nil {
+			b.logger.Warn("matter.bridge.stop.handlers_timeout", slog.Any("err", err))
+		}
+	}
+	if tcpDone != nil {
+		select {
+		case <-tcpDone:
+		case <-ctx.Done():
+			b.logger.Warn("matter.bridge.stop.tcp_serve_timeout", slog.Any("err", ctx.Err()))
+		}
+	}
+	if tcpListener != nil {
+		if err := tcpListener.WaitIdle(ctx); err != nil {
+			b.logger.Warn("matter.bridge.stop.tcp_handlers_timeout", slog.Any("err", err))
+		}
+	}
+}
+
+// quiesceServers calls [contract.ClusterQuiescer.MatterQuiesce] on every
+// server of topo that implements it, except the ones in keep — the
+// servers that stay in use.
+func quiesceServers(topo *endpoint.Topology, keep map[contract.ClusterQuiescer]bool) {
+	for _, q := range quiescers(topo) {
+		if !keep[q] {
+			q.MatterQuiesce()
+		}
+	}
+}
+
+// quiescers lists the servers of topo that implement
+// [contract.ClusterQuiescer] and can be told apart (a comparable dynamic
+// type — every pointer server).
+func quiescers(topo *endpoint.Topology) []contract.ClusterQuiescer {
+	if topo == nil {
+		return nil
+	}
+	var out []contract.ClusterQuiescer
+	for _, ep := range topo.Endpoints {
+		if ep == nil {
+			continue
+		}
+		for _, srv := range endpoint.ClusterServers(ep) {
+			if q, ok := srv.(contract.ClusterQuiescer); ok && reflect.TypeOf(q).Comparable() {
+				out = append(out, q)
+			}
+		}
+	}
+	return out
+}
+
+// Topology returns the currently assembled topology. Returns nil
+// when the bridge has not been started; safe to call concurrently
+// with [Reassemble].
+func (b *Bridge) Topology() *endpoint.Topology {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.topology
+}
+
+// Dispatcher returns the currently active IM dispatcher. Returns nil
+// when the bridge has not been started.
+func (b *Bridge) Dispatcher() im.Dispatcher {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.dispatcher == nil {
+		return nil
+	}
+	return b.dispatcher
+}
+
+// EventLog returns the bridge's persistent event buffer. Callers
+// (e.g. the IM ReadRequest handler) query it to answer historical
+// event read requests (Matter §10.6.6, chip-tool `read-event-by-id`).
+// Never nil.
+func (b *Bridge) EventLog() *im.EventLog {
+	return b.eventLog
+}
+
+// LocalAddr returns the effective UDP bind address — useful when
+// Listen=":0" lets the OS pick the port. Returns nil when not started.
+func (b *Bridge) LocalAddr() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.listener == nil {
+		return ""
+	}
+	return b.listener.LocalAddr().String()
+}
+
+// effectiveUDPPort returns the port the UDP listener is actually bound
+// to, falling back to the configured (or default) port before Start.
+//
+// `Config.Listen: ":0"` is a valid configuration — the OS then
+// assigns an ephemeral port, and advertising the 5540 default instead
+// points every commissioner's SRV lookup at a port nothing listens on.
+// Mirrors matter.js packages/node/src/behavior/system/network/
+// ServerNetworkRuntime.ts:234 (`addTransports` writes the bound
+// `ipv6Interface.port` into `network.operationalPort`) which
+// ServerNetworkRuntime.ts:89 then reads when it constructs the
+// MdnsAdvertiser.
+func (b *Bridge) effectiveUDPPort() int {
+	b.mu.RLock()
+	listener := b.listener
+	b.mu.RUnlock()
+	if listener != nil {
+		if addr := listener.LocalAddr(); addr != nil && addr.Port > 0 {
+			return addr.Port
+		}
+	}
+	return udpPort(b.cfg.Listen)
+}
+
+// endpointCount returns the count of bridged endpoints (excludes the
+// root and the aggregator). Used only for logging.
+func (b *Bridge) endpointCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.topology == nil {
+		return 0
+	}
+	return len(b.topology.Bridged())
+}
+
+// handleDatagram is the inbound path for every Matter UDP datagram.
+// Drives the full receive pipeline (header decode → session lookup
+// → decryption → protocol dispatch → IM/SC handler call → reply
+// send) via [Bridge.dispatch]. Errors at any layer are logged
+// inside dispatch; the handler discards the result so the receive
+// loop never stalls.
+//
+// Cancellation: dispatch runs under [Bridge.handlerCtx] which the
+// serve goroutine derives from its own context at Start. A Stop()
+// cancels handlerCtx so any blocked IM handler unwinds promptly.
+func (b *Bridge) handleDatagram(buf []byte, src *net.UDPAddr) {
+	ctx := b.handlerContext()
+	_ = b.receive(ctx, buf, b.udpConn(src))
+}
+
+// udpConn is the UDP adapter of [transport.Conn] for a datagram from
+// src: the bridge's listener plus the peer address. Built without a
+// listener too (test paths that never Start); the reply path sends a
+// UDP route through the listener snapshot it takes itself.
+func (b *Bridge) udpConn(src *net.UDPAddr) *udp.Conn {
+	b.mu.RLock()
+	listener := b.listener
+	b.mu.RUnlock()
+	return listener.Conn(src)
+}
+
+// handlerContext returns the context every IM/SC handler call runs
+// under. Returns context.Background when the bridge isn't
+// fully-started (the receive loop should not be running in that
+// case, but the defensive default avoids a nil deref).
+func (b *Bridge) handlerContext() context.Context {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.handlerCtx != nil {
+		return b.handlerCtx
+	}
+	return context.Background()
+}
+
+// publishOperationalRecord publishes the operational `_matter._tcp`
+// record via the configured advertiser once a real fabric identity
+// exists. Apple's MatterSupport reads operational records to detect
+// already-paired bridges; emitting a `0000…0000` placeholder
+// (CompressedFabricID + NodeID both zero) at boot makes Apple think a
+// stale bridge is on the network and silently aborts the new pairing.
+//
+// The post-AddNOC `AnnounceFabric` path publishes the record with the
+// real CompressedFabricID + NodeID so chip-tool's
+// `FindOperationalForStayActive` query still resolves once a fabric
+// is installed.
+//
+// Pre-fabric callers receive `nil` and a debug log so the no-op is
+// observable in traces.
+func (b *Bridge) publishOperationalRecord(ctx context.Context) error { //nolint:unparam // signature reserved for the actual publish path; AnnounceFabric will return non-nil once wired
+	_ = ctx
+	b.logger.Debug("matter.mdns.operational.deferred",
+		slog.String("hint", "no fabric installed yet — skipping `_matter._tcp` publish until AnnounceFabric"))
+	return nil
+}
+
+// AnnounceFabric re-publishes the operational mDNS record with the
+// supplied CompressedFabricID + NodeID so commissioners can resolve
+// the bridge to its post-commissioning Matter identity (chip-tool's
+// `FindOperationalForStayActive` queries `<compressed>-<node>._matter._tcp.local`).
+//
+// Idempotent — calling with the same values overwrites the prior
+// publish. Errors fall back to a debug log; the advertiser itself
+// reports its failure modes.
+func (b *Bridge) AnnounceFabric(ctx context.Context, compressedFabricID [8]byte, nodeID uint64) {
+	if b.advertiser == nil {
+		return
+	}
+	pubCtx, cancel := clock.WithTimeout(ctx, b.clk(), b.cfg.AdvertiseTimeout)
+	defer cancel()
+	opCfg := mdns.OperationalServiceConfig{
+		Logger:             b.logger,
+		CompressedFabricID: compressedFabricID,
+		NodeID:             nodeID,
+		Port:               uint16(b.effectiveUDPPort()), //nolint:gosec // the bound / parsed port is ≤ 65535; see #20
+		// HostName empty → the advertiser's MAC-derived default (mdns defaultHostName) so the
+		// SRV target resolves via macOS Bonjour / Linux avahi A/AAAA.
+		HostName: "",
+		// T key: matter.js ServerNetworkRuntime.ts:334-338 sets
+		// supportedTransports {tcpClient: outgoing, tcpServer: incoming}
+		// for the operational advertisement only (MdnsAdvertisement.ts:205-206).
+		TCPClient: b.cfg.TCP.Outgoing,
+		TCPServer: b.cfg.TCP.Incoming,
+	}
+	// An ICD governs its own advertised intervals: the ICD key, its
+	// threshold as SAT, and no SII while LIT (DeviceAdvertiser.ts:361-364,
+	// IcdManagementServer.ts:482-495).
+	if a, ok := b.icdAdvertisement(); ok {
+		mode := a.Mode
+		opCfg.ICD = &mode
+		opCfg.SessionActiveThreshold = uint32(a.ActiveThreshold.Milliseconds()) //nolint:gosec // G115: a uint16 of milliseconds
+		opCfg.OmitSessionIdleInterval = a.OmitIdleInterval
+	}
+	svc := mdns.BuildOperationalService(opCfg)
+	if err := b.advertiser.Publish(pubCtx, svc); err != nil {
+		b.logger.Debug("matter.mdns.fabric_publish",
+			slog.String("instance", svc.InstanceName),
+			slog.Any("err", err))
+		return
+	}
+	if b.advertiserIsNoop() {
+		b.logger.Warn("matter.mdns.fabric_not_advertised",
+			slog.String("instance", svc.InstanceName),
+			slog.String("hint", "mdns_advertise=noop suppresses the operational record — controllers cannot resolve the bridge after commissioning"))
+		return
+	}
+	b.logger.Info("matter.mdns.fabric_published",
+		slog.String("instance", svc.InstanceName))
+}
+
+// WithdrawFabric retracts the operational `_matter._tcp` instance for
+// the given (compressedFabricID, nodeID) identity — the counterpart to
+// [Bridge.AnnounceFabric] for RemoveFabric and for an UpdateNOC that
+// changed the NodeID. A republish alone cannot retire the record: the
+// advertiser re-announces what it still holds, so the stale
+// <compressedID>-<nodeID> instance keeps answering until its TTL and
+// commissioners resolve an identity that no longer exists. Mirrors
+// matter.js DeviceAdvertiser.ts:76-86 (close the fabric's
+// advertisements on update/delete before re-advertising).
+func (b *Bridge) WithdrawFabric(ctx context.Context, compressedFabricID [8]byte, nodeID uint64) {
+	if b.advertiser == nil {
+		return
+	}
+	wCtx, cancel := clock.WithTimeout(ctx, b.clk(), b.cfg.AdvertiseTimeout)
+	defer cancel()
+	svc := mdns.BuildOperationalService(mdns.OperationalServiceConfig{
+		Logger:             b.logger,
+		CompressedFabricID: compressedFabricID,
+		NodeID:             nodeID,
+		Port:               uint16(b.effectiveUDPPort()), //nolint:gosec // the bound / parsed port is ≤ 65535; see #20
+		HostName:           "",
+		TCPClient:          b.cfg.TCP.Outgoing,
+		TCPServer:          b.cfg.TCP.Incoming,
+	})
+	if err := b.advertiser.Withdraw(wCtx, svc.InstanceName, svc.ServiceType); err != nil {
+		b.logger.Debug("matter.mdns.fabric_withdraw",
+			slog.String("instance", svc.InstanceName),
+			slog.Any("err", err))
+		return
+	}
+	b.logger.Info("matter.mdns.fabric_withdrawn",
+		slog.String("instance", svc.InstanceName))
+}
+
+// CommissioningAdvertisement describes the parameters the bridge
+// publishes on `_matterc._udp` while a commissioning window is open.
+// All fields are stamped from the configured / ephemeral
+// commissioning state held by the [CommissioningWindow] and the
+// daemon's setup payload — the bridge itself does not know about
+// passcodes.
+type CommissioningAdvertisement struct {
+	Discriminator      uint16
+	VendorID           uint16
+	ProductID          uint16
+	NodeLabel          string
+	CommissioningMode  uint8
+	DeviceTypeID       uint32
+	PairingHint        uint16
+	PairingInstruction string
+	InstanceID         [8]byte
+
+	// RotatingID is the optional Matter §5.4.2.4 "Rotating Device
+	// Identifier" — 36 uppercase-hex characters when present, empty
+	// to suppress the `RI` TXT key. Callers compute it via
+	// [mdns.GenerateRotatingID] from a persisted UniqueID +
+	// LifetimeCounter pair; the bridge merely forwards the precomputed
+	// value into the mDNS service config.
+	RotatingID string
+}
+
+// AnnounceCommissioning publishes the `_matterc._udp` record (with
+// `_L<long>`, `_S<short>`, `_V<vendor>` subtypes per Matter §4.3.1.4)
+// so commissioners discover the bridge by service-type filter while
+// the window is open. Idempotent — a second call replaces the prior
+// publish.
+//
+// The instance name is remembered on the bridge so
+// [Bridge.WithdrawCommissioning] can withdraw the right record on
+// window close.
+func (b *Bridge) AnnounceCommissioning(ctx context.Context, params CommissioningAdvertisement) error {
+	if b == nil || b.advertiser == nil {
+		return nil
+	}
+	pubCtx, cancel := clock.WithTimeout(ctx, b.clk(), b.cfg.AdvertiseTimeout)
+	defer cancel()
+	svc := mdns.BuildCommissionableService(mdns.CommissionableServiceConfig{
+		Logger:             b.logger,
+		InstanceID:         params.InstanceID,
+		Discriminator:      params.Discriminator,
+		VendorID:           params.VendorID,
+		ProductID:          params.ProductID,
+		CommissioningMode:  params.CommissioningMode,
+		DeviceTypeID:       params.DeviceTypeID,
+		DeviceName:         params.NodeLabel,
+		PairingHint:        params.PairingHint,
+		PairingInstruction: params.PairingInstruction,
+		RotatingID:         params.RotatingID,
+		Port:               uint16(b.effectiveUDPPort()), //nolint:gosec // the bound / parsed port is ≤ 65535; see #20
+		// HostName empty → the advertiser's MAC-derived default (mdns defaultHostName) so the
+		// SRV target resolves via macOS Bonjour / Linux avahi A/AAAA.
+		HostName: "",
+	})
+	if err := b.advertiser.Publish(pubCtx, svc); err != nil {
+		b.logger.Warn("matter.mdns.commissioning_publish_err",
+			slog.String("instance", svc.InstanceName),
+			slog.Any("err", err))
+		return fmt.Errorf("matter.mdns.commissioning_publish: %w", err)
+	}
+	b.mu.Lock()
+	b.commissioningInstanceName = svc.InstanceName
+	b.mu.Unlock()
+	// The noop advertiser accepts every Publish without emitting a
+	// single multicast packet. Logging "published" then sends an
+	// operator hunting network problems while the record never left the
+	// process — commissioners report "device not found" against a QR
+	// code that is perfectly valid. Say what actually happened.
+	if b.advertiserIsNoop() {
+		b.logger.Warn("matter.mdns.commissioning_not_advertised",
+			slog.String("instance", svc.InstanceName),
+			slog.Int("discriminator", int(params.Discriminator)),
+			slog.String("hint", "mdns_advertise=noop suppresses the commissionable record — commissioners cannot discover the bridge; set the host's mDNS advertiser (node.Config.Advertiser or Bridge.New's advertiser)=zeroconf (or leave it unset) for pairing"))
+		return nil
+	}
+	b.logger.Info("matter.mdns.commissioning_published",
+		slog.String("instance", svc.InstanceName),
+		slog.String("host", svc.HostName),
+		slog.Int("discriminator", int(params.Discriminator)))
+	return nil
+}
+
+// advertiserIsNoop reports whether the wired advertiser is the
+// in-memory noop implementation — i.e. Publish calls succeed without
+// putting any record on the network.
+func (b *Bridge) advertiserIsNoop() bool {
+	_, ok := b.advertiser.(*mdns.Noop)
+	return ok
+}
+
+// WithdrawCommissioning withdraws the most recent
+// [Bridge.AnnounceCommissioning] publish so commissioners no longer
+// discover the bridge once the window has closed. No-op when no
+// publish is on record.
+func (b *Bridge) WithdrawCommissioning(ctx context.Context) {
+	b.mu.Lock()
+	instance := b.commissioningInstanceName
+	b.commissioningInstanceName = ""
+	advertiser := b.advertiser
+	b.mu.Unlock()
+	if instance == "" || advertiser == nil {
+		return
+	}
+	withdrawCtx, cancel := clock.WithTimeout(ctx, b.clk(), b.cfg.AdvertiseTimeout)
+	defer cancel()
+	if err := advertiser.Withdraw(withdrawCtx, instance, mdns.ServiceTypeCommissionable); err != nil {
+		b.logger.Debug("matter.mdns.commissioning_withdraw",
+			slog.String("instance", instance),
+			slog.Any("err", err))
+		return
+	}
+	b.logger.Info("matter.mdns.commissioning_withdrawn",
+		slog.String("instance", instance))
+}
+
+// udpPort extracts the port from a "host:port" listen string. Returns
+// the Matter default (5540) when the string is empty or malformed —
+// the listener has already validated the bind, so this fallback only
+// affects the advertised SRV record.
+func udpPort(listen string) int {
+	if listen == "" {
+		return udp.MatterPort
+	}
+	for i := len(listen) - 1; i >= 0; i-- {
+		if listen[i] == ':' {
+			port := 0
+			for _, c := range listen[i+1:] {
+				if c < '0' || c > '9' {
+					return udp.MatterPort
+				}
+				port = port*10 + int(c-'0')
+			}
+			if port == 0 {
+				return udp.MatterPort
+			}
+			return port
+		}
+	}
+	return udp.MatterPort
+}
+
+// AttachDiagnosticEvents wires the ring the bridge records pairing and
+// session moments into. Passing nil detaches it.
+//
+// Safe to call while the bridge serves: the receive path loads the ring
+// atomically, and a nil ring drops the record rather than panicking, so a
+// datagram in flight during an attach or a detach either records into the
+// old ring or into the new one.
+func (b *Bridge) AttachDiagnosticEvents(ring *diagevent.Ring) {
+	if b == nil {
+		return
+	}
+	b.diagEvents.Store(ring)
+}
+
+// DiagnosticEvents returns the recorded trace, newest first. Empty when
+// no ring is attached.
+func (b *Bridge) DiagnosticEvents() []diagevent.Event {
+	return b.diagRing().Snapshot()
+}
+
+// diagRing loads the attached diagnostics ring. A nil result is usable —
+// every [diagevent.Ring] method tolerates a nil receiver — so callers on
+// the receive path record unconditionally.
+func (b *Bridge) diagRing() *diagevent.Ring {
+	return b.diagEvents.Load()
+}
+
+// ControllerRTT summarises how long paired Matter controllers are taking to
+// acknowledge this bridge's reliable messages. Diagnostic only — see
+// [mrpRTTWindow] for why this stays off the cluster surface.
+//
+// Safe on a nil bridge (Matter disabled), which reports an empty summary.
+func (b *Bridge) ControllerRTT() MRPRTTStats {
+	if b == nil {
+		return MRPRTTStats{}
+	}
+	return b.outboundReliable.RTTStats()
+}

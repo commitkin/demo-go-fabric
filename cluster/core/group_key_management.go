@@ -1,0 +1,1019 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 SukramJ.
+
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/SukramJ/go-fabric/cluster"
+	"github.com/SukramJ/go-fabric/cluster/spec"
+	"github.com/SukramJ/go-fabric/contract"
+	"github.com/SukramJ/go-fabric/groups"
+	"github.com/SukramJ/go-fabric/im"
+	"github.com/SukramJ/go-fabric/store"
+)
+
+// GroupKeyManagement implements the Matter GroupKeyManagement cluster
+// (0x003F) per Matter Core Specification 1.6.1 §11.2.10 (cluster revision 4). Mandatory on
+// the Root endpoint; fabric-scoped attributes (GroupKeyMap,
+// GroupTable) are filtered to the requesting fabric by the IM layer
+// before the cluster sees them.
+//
+// The cluster is a thin facade over [store.Store] — every read goes
+// through the store, every write commits to it.
+type GroupKeyManagement struct {
+	store GroupStoreFacade
+
+	// groups is the operational group state this cluster keeps current —
+	// matter.js's GroupKeyManagementServer drives `fabric.groups` the same
+	// way (setFromGroupKeySet, removeGroupKeySet, groupKeyIdMap). nil
+	// leaves the cluster a pure store facade with an empty GroupTable.
+	groups *groups.Manager
+
+	// mu guards the fields below: the request's fabric, the limits and
+	// the cached key-set state.
+	mu                    sync.RWMutex
+	currentFabric         uint8
+	maxGroupsPerFabric    uint16
+	maxGroupKeysPerFabric uint16
+
+	// dataVersion tracks the per-cluster monotonic counter per Matter
+	// §10.6.5. Bumped at construction (non-zero sentinel) and after every
+	// successful GroupKeyMap / GroupKeySet mutation so DataVersionFilter
+	// evaluation works correctly. Satisfies
+	// [contract.ClusterDataVersion]. Mirrors matter.js behavior
+	// layer auto-tracking and chip's ember dirty-marking in
+	// src/app/clusters/group-key-mgmt-server/.
+	dataVersion cluster.DataVersionTracker
+}
+
+// GroupStoreFacade is the subset of [store.Store] this cluster uses.
+type GroupStoreFacade interface {
+	UpsertGroupKeySet(ctx context.Context, rec store.GroupKeySet) error
+	GetGroupKeySet(ctx context.Context, fabricIndex uint8, groupKeySetID uint16) (store.GroupKeySet, error)
+	ListGroupKeySets(ctx context.Context, fabricIndex uint8) ([]store.GroupKeySet, error)
+	RemoveGroupKeySet(ctx context.Context, fabricIndex uint8, groupKeySetID uint16) error
+	SetGroupKeyMapping(ctx context.Context, m store.GroupKeyMapping) error
+	RemoveGroupKeyMapping(ctx context.Context, fabricIndex uint8, groupID uint16) error
+	ListGroupKeyMappings(ctx context.Context, fabricIndex uint8) ([]store.GroupKeyMapping, error)
+}
+
+// Cluster ID + revision per Matter §11.2.10.
+const (
+	groupKeyMgmtClusterID       uint32 = 0x003F
+	groupKeyMgmtClusterRevision uint16 = 4 // matter.js HEAD group-key-management.element.ts:20 default=4 (Matter 1.6.1)
+
+	groupKeyMgmtAttrGroupKeyMap           uint32 = 0x0000
+	groupKeyMgmtAttrGroupTable            uint32 = 0x0001
+	groupKeyMgmtAttrMaxGroupsPerFabric    uint32 = 0x0002
+	groupKeyMgmtAttrMaxGroupKeysPerFabric uint32 = 0x0003
+
+	groupKeyMgmtCmdKeySetWrite              uint32 = 0x00
+	groupKeyMgmtCmdKeySetRead               uint32 = 0x01
+	groupKeyMgmtCmdKeySetReadResponse       uint32 = 0x02
+	groupKeyMgmtCmdKeySetRemove             uint32 = 0x03
+	groupKeyMgmtCmdKeySetReadAllIndices     uint32 = 0x04
+	groupKeyMgmtCmdKeySetReadAllIndicesResp uint32 = 0x05
+)
+
+// Errors.
+var errGroupKeyMgmtInvalidArg = errors.New("core: GroupKeyManagement invalid argument")
+
+// groupKeyNotFoundErr is the typed [im.StatusCodeError] returned when a
+// KeySetRead / KeySetRemove targets a group key set that does not exist on
+// the fabric. Maps to IM NotFound (0x8b), matching matter.js
+// GroupKeyManagementServer.ts (Status.NotFound) rather than a generic
+// failure.
+type groupKeyNotFoundErr struct{ id uint16 }
+
+func (e groupKeyNotFoundErr) Error() string {
+	return fmt.Sprintf("core: GroupKeyManagement key set not found: id=%d", e.id)
+}
+
+func (groupKeyNotFoundErr) MatterStatusCode() im.StatusCode { return im.StatusNotFound }
+
+var _ im.StatusCodeError = groupKeyNotFoundErr{}
+
+// groupKeyExhaustedErr is the typed error a KeySetWrite raises when
+// adding a new key set would exceed the fabric's MaxGroupKeysPerFabric
+// budget. Maps to IM ResourceExhausted (0x89), matching matter.js
+// GroupKeyManagementServer.ts:386-394.
+type groupKeyExhaustedErr struct{ maxKeys uint16 }
+
+func (e groupKeyExhaustedErr) Error() string {
+	return fmt.Sprintf("core: GroupKeyManagement key sets exhausted: max=%d per fabric", e.maxKeys)
+}
+
+func (groupKeyExhaustedErr) MatterStatusCode() im.StatusCode { return im.StatusResourceExhausted }
+
+var _ im.StatusCodeError = groupKeyExhaustedErr{}
+
+// GroupKeyMgmtConfig drives [NewGroupKeyManagement]. Defaults mirror
+// matter.js GroupKeyManagementServer.ts:609-610 at 862ad75f
+// (maxGroupKeysPerFabric = 20, maxGroupsPerFabric = 22). Spec floors
+// per Matter §11.2.4 are maxGroupKeysPerFabric ≥ 3 and
+// maxGroupsPerFabric ≥ 4.
+type GroupKeyMgmtConfig struct {
+	MaxGroupsPerFabric    uint16
+	MaxGroupKeysPerFabric uint16
+	// Groups is the node's operational group state. When set, every key
+	// set and GroupKeyMap change is applied to it, its MaxGroupsPerFabric
+	// cap follows this cluster's attribute, and GroupTable is read from
+	// it. A node with a Groups server must set it — without it the group
+	// table stays empty and no group message can be authenticated.
+	Groups *groups.Manager
+}
+
+// matter.js defaults — see GroupKeyManagementServer.ts:615-616 (the
+// server overrides the schema minimums: maxGroupKeysPerFabric = 20,
+// maxGroupsPerFabric = 22, "aligned with Groupcast quota=floor(44/2)").
+const (
+	defaultMaxGroupsPerFabric    uint16 = 22
+	defaultMaxGroupKeysPerFabric uint16 = 20
+)
+
+// NewGroupKeyManagement constructs the cluster.
+func NewGroupKeyManagement(s GroupStoreFacade, cfg GroupKeyMgmtConfig) (*GroupKeyManagement, error) {
+	if s == nil {
+		return nil, errors.New("core: GroupKeyManagement store is required")
+	}
+	if cfg.MaxGroupsPerFabric == 0 {
+		cfg.MaxGroupsPerFabric = defaultMaxGroupsPerFabric
+	}
+	if cfg.MaxGroupKeysPerFabric == 0 {
+		cfg.MaxGroupKeysPerFabric = defaultMaxGroupKeysPerFabric
+	}
+	g := &GroupKeyManagement{
+		store:                 s,
+		groups:                cfg.Groups,
+		maxGroupsPerFabric:    cfg.MaxGroupsPerFabric,
+		maxGroupKeysPerFabric: cfg.MaxGroupKeysPerFabric,
+	}
+	// Seed DataVersion at a non-zero sentinel on construction so
+	// DataVersionFilter=0 does not produce a false-positive cache hit on
+	// the first read.
+	g.dataVersion.Bump()
+	if g.groups != nil {
+		// The cap AddGroup enforces is this cluster's attribute
+		// (matter.js addEndpointForGroup reads state.maxGroupsPerFabric),
+		// and a membership change is a GroupTable change.
+		g.groups.SetMaxGroupsPerFabric(int(cfg.MaxGroupsPerFabric))
+		g.groups.OnGroupTableChanged(func(uint8) { g.dataVersion.Bump() })
+	}
+	return g, nil
+}
+
+// syncGroups applies a committed key set / GroupKeyMap change to the
+// operational group state. Mirrors the fabric.groups calls of matter.js
+// GroupKeyManagementServer (keySetWrite → setFromGroupKeySet,
+// keySetRemove → removeGroupKeySet, #updateGroupKeyMap →
+// groupKeyIdMap).
+func (g *GroupKeyManagement) syncGroups(ctx context.Context, fabric uint8) error {
+	if g.groups == nil {
+		return nil
+	}
+	if err := g.groups.Reload(ctx, fabric); err != nil {
+		return fmt.Errorf("core: GroupKeyManagement: refresh group state: %w", err)
+	}
+	return nil
+}
+
+// Compile-time assertions.
+var (
+	_ contract.ClusterServer                  = (*GroupKeyManagement)(nil)
+	_ contract.ClusterCommandLister           = (*GroupKeyManagement)(nil)
+	_ contract.ClusterDataVersion             = (*GroupKeyManagement)(nil)
+	_ contract.ClusterCommandInvokePrivilege  = (*GroupKeyManagement)(nil)
+	_ contract.ClusterAttributeWritePrivilege = (*GroupKeyManagement)(nil)
+)
+
+// MatterDataVersion implements [contract.ClusterDataVersion].
+// Returns the per-cluster monotonic counter seeded at construction and
+// bumped on every GroupKeyMap / GroupKeySet mutation. Mirrors matter.js
+// behavior layer auto-tracking and chip's ember dirty-marking in
+// src/app/clusters/group-key-mgmt-server/.
+func (g *GroupKeyManagement) MatterDataVersion() uint32 {
+	return g.dataVersion.Current()
+}
+
+// MatterClusterID implements [contract.ClusterServer].
+func (g *GroupKeyManagement) MatterClusterID() uint32 { return groupKeyMgmtClusterID }
+
+// MinInvokePrivilege implements [contract.ClusterCommandInvokePrivilege].
+// Every GroupKeyManagement command requires Administer (5) per Matter
+// §11.2.10 (access "F A"). Mirrors matter.js
+// packages/model/src/standard/elements/group-key-management.element.ts:48,54,65,71.
+func (g *GroupKeyManagement) MinInvokePrivilege(cmdID uint32) uint8 {
+	switch cmdID {
+	case groupKeyMgmtCmdKeySetWrite, groupKeyMgmtCmdKeySetRead, groupKeyMgmtCmdKeySetRemove, groupKeyMgmtCmdKeySetReadAllIndices:
+		return 5 // Administer
+	default:
+		return 3 // Operate — standard default
+	}
+}
+
+// MinWritePrivilege implements [contract.ClusterAttributeWritePrivilege].
+// GroupKeyMap (0x0000) requires Manage (4) per Matter §11.2.10 (access
+// "RW F VM"). Mirrors matter.js packages/model/src/standard/elements/
+// group-key-management.element.ts:28.
+func (g *GroupKeyManagement) MinWritePrivilege(attrID uint32) uint8 {
+	switch attrID {
+	case groupKeyMgmtAttrGroupKeyMap:
+		return 4 // Manage
+	default:
+		return 3 // Operate — standard default
+	}
+}
+
+// GroupKeyMapStruct mirrors Matter §11.2.10.4.1.
+type GroupKeyMapStruct struct {
+	GroupID       uint16
+	GroupKeySetID uint16
+	FabricIndex   uint8
+}
+
+// GroupInfoMapStruct mirrors Matter §11.2.10.4.2.
+type GroupInfoMapStruct struct {
+	GroupID     uint16
+	Endpoints   []uint16
+	GroupName   string
+	FabricIndex uint8
+}
+
+// GroupKeySetStruct mirrors Matter §11.2.10.4.3.
+//
+// A zero EpochStartTime1 / EpochStartTime2 stands for the null the wire
+// carries for an unused slot: a used slot's start time is always greater
+// than EpochStartTime0, which is itself at least 1 for every key set but
+// the IPK (key set 0, start time 0).
+type GroupKeySetStruct struct {
+	GroupKeySetID          uint16
+	GroupKeySecurityPolicy uint8
+	EpochKey0              []byte // nullable
+	EpochStartTime0        uint64
+	EpochKey1              []byte
+	EpochStartTime1        uint64
+	EpochKey2              []byte
+	EpochStartTime2        uint64
+	// GroupKeyMulticastPolicy is field 8 (GroupKeyMulticastPolicyEnum).
+	// It has no effect: KeySetWrite accepts any value and does not store
+	// it, and KeySetRead reports PerGroupID while the model still defines
+	// the field. Mirrors matter.js 452d6f5c,
+	// packages/node/src/behaviors/group-key-management/
+	// GroupKeyManagementServer.ts:withoutMulticastPolicy / keySetRead
+	// (reportsMulticastPolicy).
+	GroupKeyMulticastPolicy uint8
+}
+
+// GroupKeyMulticastPolicyPerGroupID is GroupKeyMulticastPolicyEnum
+// PerGroupId (0), the value KeySetRead reports for every key set
+// (group-key-management.element.ts GroupKeyMulticastPolicyEnum).
+const GroupKeyMulticastPolicyPerGroupID uint8 = 0
+
+// MatterRead implements [contract.ClusterServer].
+//
+// A read without an IM request behind it covers the fabric last set with
+// [GroupKeyManagement.SetCurrentFabric].
+func (g *GroupKeyManagement) MatterRead(attrID uint32) (any, bool) {
+	return g.matterReadWithCtx(context.Background(), attrID, true)
+}
+
+// MatterReadFiltered is the read path for the fabric-scoped GroupKeyMap
+// and GroupTable: a fabric-filtered read sees the accessing fabric's
+// entries, an unfiltered one every fabric's (see readFabrics).
+func (g *GroupKeyManagement) MatterReadFiltered(ctx context.Context, attrID uint32) (any, bool) {
+	return g.matterReadWithCtx(ctx, attrID, false)
+}
+
+func (g *GroupKeyManagement) matterReadWithCtx(ctx context.Context, attrID uint32, direct bool) (any, bool) {
+	switch attrID {
+	case groupKeyMgmtAttrGroupKeyMap:
+		fabrics, err := g.readFabrics(ctx, direct)
+		if err != nil {
+			return nil, false
+		}
+		out := []GroupKeyMapStruct{}
+		for _, fabric := range fabrics {
+			mappings, err := g.store.ListGroupKeyMappings(ctx, fabric)
+			if err != nil {
+				return nil, false
+			}
+			for _, m := range mappings {
+				out = append(out, GroupKeyMapStruct{
+					GroupID:       m.GroupID,
+					GroupKeySetID: m.GroupKeySetID,
+					FabricIndex:   m.FabricIndex,
+				})
+			}
+		}
+		return out, true
+	case groupKeyMgmtAttrGroupTable:
+		// The group table the Groups servers maintain. Mirrors matter.js
+		// GroupKeyManagementServer state `groupTable` (addEndpointForGroup
+		// / removeEndpoint).
+		if g.groups == nil {
+			return []GroupInfoMapStruct{}, true
+		}
+		fabrics, err := g.readFabrics(ctx, direct)
+		if err != nil {
+			return nil, false
+		}
+		out := []GroupInfoMapStruct{}
+		for _, fabric := range fabrics {
+			table, err := g.groups.GroupTable(ctx, fabric)
+			if err != nil {
+				return nil, false
+			}
+			for _, e := range table {
+				out = append(out, GroupInfoMapStruct{GroupID: e.GroupID, Endpoints: e.Endpoints, GroupName: e.GroupName, FabricIndex: fabric})
+			}
+		}
+		return out, true
+	case groupKeyMgmtAttrMaxGroupsPerFabric:
+		g.mu.RLock()
+		v := g.maxGroupsPerFabric
+		g.mu.RUnlock()
+		return v, true
+	case groupKeyMgmtAttrMaxGroupKeysPerFabric:
+		g.mu.RLock()
+		v := g.maxGroupKeysPerFabric
+		g.mu.RUnlock()
+		return v, true
+	case cluster.AttrGlobalFeatureMap:
+		return uint32(0), true
+	case cluster.AttrGlobalClusterRevision:
+		return groupKeyMgmtClusterRevision, true
+	// Global attributes 0xFFF8–0xFFFB: mirrors matter.js ClusterServer
+	// auto-populated globalAttributes
+	// (packages/node/src/behavior/cluster/ClusterBehavior.ts) and chip
+	// endpoint_config.h cluster metadata tables.
+	case cluster.AttrGlobalGeneratedCommandList:
+		// GKM generated commands: KeySetReadResponse (0x02),
+		// KeySetReadAllIndicesResp (0x05).
+		return []uint32{
+			groupKeyMgmtCmdKeySetReadResponse,       // 0x02
+			groupKeyMgmtCmdKeySetReadAllIndicesResp, // 0x05
+		}, true
+	case cluster.AttrGlobalAcceptedCommandList:
+		// GKM accepted commands per Matter §11.2.10.
+		return []uint32{
+			groupKeyMgmtCmdKeySetWrite,          // 0x00
+			groupKeyMgmtCmdKeySetRead,           // 0x01
+			groupKeyMgmtCmdKeySetRemove,         // 0x03
+			groupKeyMgmtCmdKeySetReadAllIndices, // 0x04
+		}, true
+	case cluster.AttrGlobalAttributeList:
+		// Full attribute list per Matter §11.2.10 + global attrs.
+		return []uint32{
+			groupKeyMgmtAttrGroupKeyMap,            // 0x0000
+			groupKeyMgmtAttrGroupTable,             // 0x0001
+			groupKeyMgmtAttrMaxGroupsPerFabric,     // 0x0002
+			groupKeyMgmtAttrMaxGroupKeysPerFabric,  // 0x0003
+			cluster.AttrGlobalFeatureMap,           // 0xFFFC
+			cluster.AttrGlobalClusterRevision,      // 0xFFFD
+			cluster.AttrGlobalGeneratedCommandList, // 0xFFF8
+			cluster.AttrGlobalAcceptedCommandList,  // 0xFFF9
+			cluster.AttrGlobalAttributeList,        // 0xFFFB
+		}, true
+	}
+	return nil, false
+}
+
+// fabricLister is the optional store capability an unfiltered read of a
+// fabric-scoped list needs: every fabric's index. Every store.Port has it.
+type fabricLister interface {
+	ListFabrics(ctx context.Context) ([]store.FabricRecord, error)
+}
+
+// readFabrics returns the fabrics whose entries a GroupKeyMap / GroupTable
+// read covers. A fabric-filtered read covers the accessing fabric (the
+// legacy SetCurrentFabric value when the request carries none); an
+// unfiltered read covers every fabric. Neither list has a fabric-sensitive
+// field (group-key-management.element.ts: GroupKeyMapStruct and
+// GroupInfoMapStruct carry access "F" only), so the other fabrics' entries
+// go out whole. Mirrors matter.js ListManager createProxy, which filters a
+// fabric-scoped list only for `session.fabricFiltered ||
+// config.fabricSensitive`, the way OperationalCredentials.Fabrics and NOCs
+// already read here.
+//
+// Only a direct read — [GroupKeyManagement.MatterRead], no request behind
+// it — falls back to the SetCurrentFabric value. A fabric-filtered request
+// from a session that has no fabric yet (PASE before AddNOC, FabricIndex
+// 0) covers no fabric at all: matter.js ListManager's
+// FabricFilteredListProxyHandler shows a fabric-filtered session only the
+// entries of `session.fabric`, and such a session has none.
+func (g *GroupKeyManagement) readFabrics(ctx context.Context, direct bool) ([]uint8, error) {
+	filtered, fabric := im.FabricFilterFromContext(ctx)
+	if direct || filtered {
+		if fabric == 0 && direct {
+			g.mu.RLock()
+			fabric = g.currentFabric
+			g.mu.RUnlock()
+		}
+		if fabric == 0 {
+			return nil, nil
+		}
+		return []uint8{fabric}, nil
+	}
+	if lister, ok := g.store.(fabricLister); ok {
+		recs, err := lister.ListFabrics(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("core: GroupKeyManagement: list fabrics: %w", err)
+		}
+		out := make([]uint8, 0, len(recs))
+		for _, r := range recs {
+			out = append(out, r.FabricIndex)
+		}
+		slices.Sort(out)
+		return out, nil
+	}
+	if g.groups != nil {
+		idxs, err := g.groups.Fabrics(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("core: GroupKeyManagement: list fabrics: %w", err)
+		}
+		return idxs, nil
+	}
+	// A store that cannot enumerate fabrics leaves the accessing one.
+	if fabric == 0 {
+		return nil, nil
+	}
+	return []uint8{fabric}, nil
+}
+
+// MatterWrite handles GroupKeyMap as a writable attribute (Matter
+// §11.2.10.4.1). The IM layer pre-filters the list to the requesting
+// fabric.
+func (g *GroupKeyManagement) MatterWrite(ctx context.Context, attrID uint32, value any) error {
+	if attrID != groupKeyMgmtAttrGroupKeyMap {
+		return spec.Errorf(im.StatusUnsupportedWrite, "core: GroupKeyManagement attribute 0x%04X is read-only", attrID)
+	}
+	list, ok := value.([]GroupKeyMapStruct)
+	if !ok {
+		return fmt.Errorf("%w: GroupKeyMap write expected []GroupKeyMapStruct, got %T", errGroupKeyMgmtInvalidArg, value)
+	}
+	// Resolve fabric from the IM dispatcher's filter context:
+	// g.currentFabric is set by SetCurrentFabric which has no production
+	// caller, so every inbound write would see fabric=0 and reject as
+	// cross-fabric. FabricFilterFromContext returns the session's fabric
+	// on CASE (after AddNOC) — the correct value for a fabric-scoped write.
+	_, fabric := im.FabricFilterFromContext(ctx)
+	if fabric == 0 {
+		// Fall back to the legacy SetCurrentFabric path so test
+		// harnesses that haven't migrated to FabricFilterFromContext
+		// still work.
+		g.mu.RLock()
+		fabric = g.currentFabric
+		g.mu.RUnlock()
+	}
+
+	// Matter §11.2.10.4.1 semantics: writing GroupKeyMap REPLACES the
+	// fabric's list. Entries the controller left out are unbound, so the
+	// write has to delete them — keeping them would make a read
+	// contradict the controller's own write it just acknowledged.
+	//
+	// The FabricIndex a client puts on an entry is raw input, not a
+	// scope: every entry is stamped with the accessing fabric below, the
+	// way AccessControl.MatterWrite stamps ACL entries. matter.js injects
+	// the session's fabric into every fabric-scoped struct before the
+	// behaviour sees it (packages/protocol/src/action/server/
+	// AttributeWriteResponse.ts:461-467, overwriting via
+	// packages/types/src/tlv/TlvObject.ts:306-310), and
+	// GroupKeyManagementServer.ts:181-236 #validateGroupKeyMap never
+	// compares an entry's fabricIndex with the session — so a controller
+	// that omits the field (decoded as 0) or echoes a stale value gets
+	// its write applied, not refused.
+	if err := g.validateGroupKeyMap(list); err != nil {
+		return err
+	}
+	existing, err := g.store.ListGroupKeyMappings(ctx, fabric)
+	if err != nil {
+		return fmt.Errorf("core: GroupKeyMap write: list current bindings: %w", err)
+	}
+	for _, m := range list {
+		if err := g.store.SetGroupKeyMapping(ctx, store.GroupKeyMapping{
+			FabricIndex:   fabric,
+			GroupID:       m.GroupID,
+			GroupKeySetID: m.GroupKeySetID,
+		}); err != nil {
+			return fmt.Errorf("core: GroupKeyMap write: %w", err)
+		}
+	}
+	for _, prev := range existing {
+		if slices.ContainsFunc(list, func(m GroupKeyMapStruct) bool { return m.GroupID == prev.GroupID }) {
+			continue
+		}
+		if err := g.store.RemoveGroupKeyMapping(ctx, fabric, prev.GroupID); err != nil {
+			return fmt.Errorf("core: GroupKeyMap write: remove dropped binding %d: %w", prev.GroupID, err)
+		}
+	}
+	// Bump DataVersion after a successful GroupKeyMap mutation so
+	// DataVersionFilter evaluation correctly detects the cluster changed.
+	g.dataVersion.Bump()
+	return g.syncGroups(ctx, fabric)
+}
+
+// gkmStatusError is a GroupKeyManagement rejection that carries the exact
+// IM status matter.js answers with (a StatusResponseError there).
+type gkmStatusError struct {
+	code im.StatusCode
+	msg  string
+}
+
+func (e gkmStatusError) Error() string { return "core: GroupKeyManagement: " + e.msg }
+
+// MatterStatusCode implements [im.StatusCodeError].
+func (e gkmStatusError) MatterStatusCode() im.StatusCode { return e.code }
+
+var _ im.StatusCodeError = gkmStatusError{}
+
+// isApplicationGroupID reports whether id lies in the Application Group ID
+// range 0x0001..0xFEFF (Matter §2.5.4 Table 2). Mirrors matter.js
+// packages/types/src/datatype/GroupId.ts:isApplicationGroupId.
+func isApplicationGroupID(id uint16) bool { return id >= 0x0001 && id <= 0xFEFF }
+
+// validateGroupKeyMap applies the checks matter.js runs before a
+// GroupKeyMap write is accepted: every GroupId must be an Application
+// Group ID (InvalidAction), a GroupId may appear once per fabric
+// (ConstraintError), and no fabric may map more than MaxGroupsPerFabric
+// groups (ResourceExhausted). Every entry belongs to the accessing fabric
+// (see MatterWrite), so the per-fabric count is the list length. The
+// mapped key set is deliberately not required to exist — matter.js leaves
+// that check commented out because certification tests write it first.
+// Mirrors GroupKeyManagementServer.ts:#validateGroupKeyMap.
+func (g *GroupKeyManagement) validateGroupKeyMap(list []GroupKeyMapStruct) error {
+	seen := make(map[uint16]struct{}, len(list))
+	for _, m := range list {
+		if !isApplicationGroupID(m.GroupID) {
+			return gkmStatusError{im.StatusInvalidAction, fmt.Sprintf("GroupKeyMap: GroupId 0x%04X is not an operational group id", m.GroupID)}
+		}
+		if _, dup := seen[m.GroupID]; dup {
+			return gkmStatusError{im.StatusConstraintError, fmt.Sprintf("GroupKeyMap: duplicate GroupId 0x%04X", m.GroupID)}
+		}
+		seen[m.GroupID] = struct{}{}
+	}
+	g.mu.RLock()
+	maxGroups := g.maxGroupsPerFabric
+	g.mu.RUnlock()
+	if len(list) > int(maxGroups) {
+		return gkmStatusError{im.StatusResourceExhausted, fmt.Sprintf("GroupKeyMap: too many groups per fabric, maximum is %d", maxGroups)}
+	}
+	return nil
+}
+
+// KeySetWriteRequest mirrors Matter §11.2.10.6.1.
+type KeySetWriteRequest struct {
+	GroupKeySet GroupKeySetStruct
+}
+
+// KeySetReadRequest mirrors Matter §11.2.10.6.2.
+type KeySetReadRequest struct {
+	GroupKeySetID uint16
+}
+
+// KeySetReadResponse mirrors Matter §11.2.10.6.3.
+type KeySetReadResponse struct {
+	GroupKeySet GroupKeySetStruct
+}
+
+// KeySetRemoveRequest mirrors Matter §11.2.10.6.4.
+type KeySetRemoveRequest struct {
+	GroupKeySetID uint16
+}
+
+// KeySetReadAllIndicesResponse mirrors Matter §11.2.10.6.5.
+type KeySetReadAllIndicesResponse struct {
+	GroupKeySetIDs []uint16
+}
+
+// MatterInvoke implements [contract.ClusterServer].
+func (g *GroupKeyManagement) MatterInvoke(ctx context.Context, cmdID uint32, fields any) (any, error) {
+	// Resolve fabric from IM dispatcher context: SetCurrentFabric has no
+	// production caller, so every KeySetWrite / KeySetRead / KeySetRemove /
+	// KeySetReadAllIndices command arriving on a post-AddNOC CASE session
+	// previously saw fabric=0 and returned "command without active fabric" —
+	// which commissioners retransmit-loop on. FabricFilterFromContext returns
+	// the session's fabric (CASE > 0) and falls through to the legacy
+	// currentFabric only when no IM context is wired (test paths).
+	_, fabric := im.FabricFilterFromContext(ctx)
+	if fabric == 0 {
+		g.mu.RLock()
+		fabric = g.currentFabric
+		g.mu.RUnlock()
+	}
+	if fabric == 0 {
+		return nil, errors.New("core: GroupKeyManagement command without active fabric")
+	}
+
+	switch cmdID {
+	case groupKeyMgmtCmdKeySetWrite:
+		return g.handleKeySetWrite(ctx, fabric, fields)
+	case groupKeyMgmtCmdKeySetRead:
+		return g.handleKeySetRead(ctx, fabric, fields)
+	case groupKeyMgmtCmdKeySetRemove:
+		return g.handleKeySetRemove(ctx, fabric, fields)
+	case groupKeyMgmtCmdKeySetReadAllIndices:
+		return g.handleKeySetReadAllIndices(ctx, fabric)
+	}
+	return nil, im.UnsupportedCommandf("core: GroupKeyManagement command 0x%02X not supported", cmdID)
+}
+
+// MatterReportable lists subscribe-able attributes.
+//
+// GroupKeyMap is absent: since cluster revision 4 (Matter 1.6.1) it
+// carries quality "N C" (group-key-management.element.ts GroupKeyMap),
+// and "C" (changesOmitted) means a change to it is never reported to a
+// subscriber. Mirrors matter.js packages/node/src/behavior/internal/
+// ServerBehaviorBacking.ts:#configureEventSuppression, which suppresses
+// change broadcasts for every changesOmitted attribute, and
+// packages/node/src/node/integration/ProtocolService.ts:addCluster, which
+// leaves such attributes out of the attrsChanged set. The attribute stays
+// readable; a controller sees a new value on its next read.
+func (g *GroupKeyManagement) MatterReportable() []uint32 {
+	return []uint32{groupKeyMgmtAttrGroupTable}
+}
+
+// MatterAttributes implements [contract.ClusterAttributeLister]
+// so wildcard subscribe enumerates the full cluster surface.
+//
+// The globals are included so Apple's initial subscribe sweep can cache
+// GeneratedCommandList, AcceptedCommandList and AttributeList for cluster
+// 0x3F. EventList (0xFFFA) is not: matter.js marks it deprecated
+// (event-list.element.ts conformance "D") and the dispatcher leaves it out
+// of every synthesised AttributeList (endpoint/dispatcher.go
+// synthesizeGlobalRead), so listing it here made this one cluster disagree
+// with every other — the chip-tool data-model sweep is what noticed.
+func (g *GroupKeyManagement) MatterAttributes() []uint32 {
+	return []uint32{
+		groupKeyMgmtAttrGroupKeyMap,
+		groupKeyMgmtAttrGroupTable,
+		groupKeyMgmtAttrMaxGroupsPerFabric,
+		groupKeyMgmtAttrMaxGroupKeysPerFabric,
+		cluster.AttrGlobalFeatureMap,
+		cluster.AttrGlobalClusterRevision,
+		cluster.AttrGlobalGeneratedCommandList,
+		cluster.AttrGlobalAcceptedCommandList,
+		cluster.AttrGlobalAttributeList,
+	}
+}
+
+// MatterAcceptedCommands implements [contract.ClusterCommandLister].
+// Lists the command IDs the server handles via MatterInvoke.
+// Mirrors matter.js packages/model/src/standard/elements/
+// group-key-management.element.ts accepted commands.
+func (g *GroupKeyManagement) MatterAcceptedCommands() []uint32 {
+	return []uint32{
+		groupKeyMgmtCmdKeySetWrite,          // 0x00
+		groupKeyMgmtCmdKeySetRead,           // 0x01
+		groupKeyMgmtCmdKeySetRemove,         // 0x03
+		groupKeyMgmtCmdKeySetReadAllIndices, // 0x04
+	}
+}
+
+// MatterGeneratedCommands implements [contract.ClusterCommandLister].
+// Lists the response command IDs this server may emit.
+// Mirrors matter.js packages/model/src/standard/elements/
+// group-key-management.element.ts generated commands.
+func (g *GroupKeyManagement) MatterGeneratedCommands() []uint32 {
+	return []uint32{
+		groupKeyMgmtCmdKeySetReadResponse,       // 0x02
+		groupKeyMgmtCmdKeySetReadAllIndicesResp, // 0x05
+	}
+}
+
+// SetCurrentFabric is called by the IM dispatcher before each
+// fabric-scoped invocation.
+func (g *GroupKeyManagement) SetCurrentFabric(idx uint8) {
+	g.mu.Lock()
+	g.currentFabric = idx
+	g.mu.Unlock()
+}
+
+// max64BitTime mirrors matter.js MAX_64BIT_TIME — when an
+// EpochStartTime field carries this sentinel the corresponding slot
+// is disabled (see GroupKeyManagementServer.ts:24,298-309).
+const max64BitTime uint64 = 0xFFFFFFFFFFFFFFFF
+
+// ipkDefaultEpochStartTime mirrors matter.js
+// `IPK_DEFAULT_EPOCH_START_TIME` (the sentinel reserved for the IPK).
+// EpochStartTime0 must be strictly greater than this value
+// (GroupKeyManagementServer.ts:314-317).
+const ipkDefaultEpochStartTime uint64 = 0
+
+func (g *GroupKeyManagement) handleKeySetWrite(ctx context.Context, fabric uint8, fields any) (any, error) {
+	req, ok := fields.(KeySetWriteRequest)
+	if !ok {
+		return nil, fmt.Errorf("%w: KeySetWriteRequest expected, got %T", errGroupKeyMgmtInvalidArg, fields)
+	}
+	gks := req.GroupKeySet
+
+	// Mirrors matter.js packages/node/src/behaviors/group-key-management/
+	// GroupKeyManagementServer.ts:280-352. Five validation classes,
+	// every failure is reported as InvalidCommand (a typed
+	// spec.Errorf(im.StatusInvalidCommand, …)):
+	//
+	//   1. MAX_64BIT_TIME on EpochStartTimeN disables the slot —
+	//      treat (start, key) as null.
+	//   2. EpochKey0 + EpochStartTime0 are mandatory and EpochStartTime0
+	//      must exceed IPK_DEFAULT_EPOCH_START_TIME.
+	//   3. EpochKey1 ↔ EpochStartTime1 must agree (both set or both
+	//      absent), EpochStartTime1 > EpochStartTime0.
+	//   4. EpochKey2 ↔ EpochStartTime2 must agree, EpochStartTime2 >
+	//      EpochStartTime1, and EpochKey1 must be present whenever
+	//      EpochKey2 is present.
+	//   5. GroupKeySecurityPolicy must be TrustFirst (the only value
+	//      matter.js accepts as of HEAD).
+	if gks.EpochStartTime0 == max64BitTime {
+		gks.EpochStartTime0 = 0
+		gks.EpochKey0 = nil
+	}
+	if gks.EpochStartTime1 == max64BitTime {
+		gks.EpochStartTime1 = 0
+		gks.EpochKey1 = nil
+	}
+	if gks.EpochStartTime2 == max64BitTime {
+		gks.EpochStartTime2 = 0
+		gks.EpochKey2 = nil
+	}
+
+	// EpochKey length constraint: each non-nil key must be exactly 16 bytes.
+	// Mirrors chip src/app/clusters/group-key-mgmt-server/
+	// GroupKeyManagementCluster.cpp: VerifyOrExit(epochKey.size() == 16,
+	// err = CHIP_ERROR_INVALID_ARGUMENT), answered as
+	// Status::ConstraintError: the error below carries that status.
+	const epochKeyLen = 16
+	if len(gks.EpochKey0) > 0 && len(gks.EpochKey0) != epochKeyLen {
+		return nil, spec.Errorf(im.StatusConstraintError, "core: KeySetWrite: constraint error: EpochKey0 must be exactly %d bytes, got %d", epochKeyLen, len(gks.EpochKey0))
+	}
+	if len(gks.EpochKey1) > 0 && len(gks.EpochKey1) != epochKeyLen {
+		return nil, spec.Errorf(im.StatusConstraintError, "core: KeySetWrite: constraint error: EpochKey1 must be exactly %d bytes, got %d", epochKeyLen, len(gks.EpochKey1))
+	}
+	if len(gks.EpochKey2) > 0 && len(gks.EpochKey2) != epochKeyLen {
+		return nil, spec.Errorf(im.StatusConstraintError, "core: KeySetWrite: constraint error: EpochKey2 must be exactly %d bytes, got %d", epochKeyLen, len(gks.EpochKey2))
+	}
+
+	if len(gks.EpochKey0) == 0 || gks.EpochStartTime0 == 0 {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochKey0 and EpochStartTime0 must be set")
+	}
+	if gks.EpochStartTime0 <= ipkDefaultEpochStartTime {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochStartTime0 must be > IPK default")
+	}
+
+	if len(gks.EpochKey1) > 0 && (gks.EpochStartTime1 == 0 || gks.EpochStartTime1 <= gks.EpochStartTime0) {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochStartTime1 must be set and greater than EpochStartTime0")
+	}
+	if len(gks.EpochKey1) == 0 && gks.EpochStartTime1 != 0 {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochKey1 must be set if EpochStartTime1 is set")
+	}
+
+	if len(gks.EpochKey2) > 0 && len(gks.EpochKey1) == 0 {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochKey1 must be set if EpochKey2 is set")
+	}
+	if len(gks.EpochKey2) > 0 && (gks.EpochStartTime2 == 0 || gks.EpochStartTime1 == 0 || gks.EpochStartTime2 <= gks.EpochStartTime1) {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochStartTime2 must be set and greater than EpochStartTime1")
+	}
+	if len(gks.EpochKey2) == 0 && gks.EpochStartTime2 != 0 {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: EpochKey2 must be set if EpochStartTime2 is set")
+	}
+
+	if store.SecurityPolicy(gks.GroupKeySecurityPolicy) != store.SecurityPolicyTrustFirst {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetWrite: invalid command argument: GroupKeySecurityPolicy must be TrustFirst")
+	}
+	// GroupKeyMulticastPolicy (field 8) is accepted whatever its value and
+	// never stored — matter.js 452d6f5c dropped the PerGroupID-only check
+	// (GroupKeyManagementServer.ts:keySetWrite → withoutMulticastPolicy).
+
+	if err := g.enforceKeySetBudget(ctx, fabric, gks.GroupKeySetID); err != nil {
+		return nil, err
+	}
+
+	rec := store.GroupKeySet{
+		FabricIndex:    fabric,
+		GroupKeySetID:  gks.GroupKeySetID,
+		SecurityPolicy: store.SecurityPolicy(gks.GroupKeySecurityPolicy),
+		EpochKey0:      gks.EpochKey0,
+		EpochStart0:    gks.EpochStartTime0,
+		EpochKey1:      gks.EpochKey1,
+		EpochStart1:    gks.EpochStartTime1,
+		EpochKey2:      gks.EpochKey2,
+		EpochStart2:    gks.EpochStartTime2,
+	}
+	if err := g.store.UpsertGroupKeySet(ctx, rec); err != nil {
+		return nil, fmt.Errorf("core: KeySetWrite: %w", err)
+	}
+	// Bump DataVersion after a successful KeySetWrite so DataVersionFilter
+	// evaluation correctly detects the cluster changed.
+	g.dataVersion.Bump()
+	return nil, g.syncGroups(ctx, fabric)
+}
+
+// enforceKeySetBudget rejects ADDING a new key-set id once the
+// fabric's MaxGroupKeysPerFabric budget is reached — updating an
+// existing key set is always allowed. Mirrors matter.js
+// GroupKeyManagementServer.ts:keySetWrite, which counts the fabric's
+// written key sets plus one for the implicit IPK key set 0 and rejects
+// with ResourceExhausted when that count reaches the cap. Key set 0 is
+// counted once whether or not the store holds a row for it (AddNOC
+// installs one; a store that predates that does not).
+func (g *GroupKeyManagement) enforceKeySetBudget(ctx context.Context, fabric uint8, id uint16) error {
+	existing, err := g.store.ListGroupKeySets(ctx, fabric)
+	if err != nil {
+		return fmt.Errorf("core: KeySetWrite: %w", err)
+	}
+	written := 0
+	for _, ks := range existing {
+		if ks.GroupKeySetID == id {
+			return nil
+		}
+		if ks.GroupKeySetID != 0 {
+			written++
+		}
+	}
+	if written+1 >= int(g.maxGroupKeysPerFabric) {
+		return groupKeyExhaustedErr{maxKeys: g.maxGroupKeysPerFabric}
+	}
+	return nil
+}
+
+func (g *GroupKeyManagement) handleKeySetRead(ctx context.Context, fabric uint8, fields any) (any, error) {
+	req, ok := fields.(KeySetReadRequest)
+	if !ok {
+		return nil, fmt.Errorf("%w: KeySetReadRequest expected, got %T", errGroupKeyMgmtInvalidArg, fields)
+	}
+	rec, err := g.store.GetGroupKeySet(ctx, fabric, req.GroupKeySetID)
+	if errors.Is(err, store.ErrGroupKeySetNotFound) {
+		return nil, groupKeyNotFoundErr{req.GroupKeySetID}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("core: KeySetRead: %w", err)
+	}
+	return KeySetReadResponse{
+		GroupKeySet: GroupKeySetStruct{
+			GroupKeySetID:          rec.GroupKeySetID,
+			GroupKeySecurityPolicy: uint8(rec.SecurityPolicy),
+			// Per Matter §11.2.10.6.3, EpochKey* fields are nulled out
+			// in the response (the keys never leave the bridge after
+			// initial write). We intentionally omit them.
+			EpochStartTime0: rec.EpochStart0,
+			EpochStartTime1: rec.EpochStart1,
+			EpochStartTime2: rec.EpochStart2,
+			// matter.js 452d6f5c: KeySetRead reports PerGroupID while the
+			// model defines the field (GroupKeyManagementServer.ts:keySetRead,
+			// reportsMulticastPolicy).
+			GroupKeyMulticastPolicy: GroupKeyMulticastPolicyPerGroupID,
+		},
+	}, nil
+}
+
+func (g *GroupKeyManagement) handleKeySetRemove(ctx context.Context, fabric uint8, fields any) (any, error) {
+	req, ok := fields.(KeySetRemoveRequest)
+	if !ok {
+		return nil, fmt.Errorf("%w: KeySetRemoveRequest expected, got %T", errGroupKeyMgmtInvalidArg, fields)
+	}
+	// Mirrors matter.js packages/node/src/behaviors/group-key-management/
+	// GroupKeyManagementServer.ts:405-408 — GroupKeySet 0 is the IPK
+	// (Identity Protection Key) that the bridge needs for CASE; the
+	// spec forbids deleting it via KeySetRemove. matter.js throws a
+	// StatusResponseError with InvalidCommand; we surface the same
+	// status as a typed spec.Errorf.
+	if req.GroupKeySetID == 0 {
+		return nil, spec.Errorf(im.StatusInvalidCommand, "core: KeySetRemove: invalid command argument: GroupKeySet 0 (IPK) cannot be removed")
+	}
+	// Removing a non-existent key set must return NotFound, not silent
+	// success. matter.js GroupKeyManagementServer.ts throws Status.NotFound
+	// (the bridge's store RemoveGroupKeySet is idempotent, so an existence
+	// check is needed to surface the correct status).
+	if _, err := g.store.GetGroupKeySet(ctx, fabric, req.GroupKeySetID); errors.Is(err, store.ErrGroupKeySetNotFound) {
+		return nil, groupKeyNotFoundErr{req.GroupKeySetID}
+	} else if err != nil {
+		return nil, fmt.Errorf("core: KeySetRemove: %w", err)
+	}
+	if err := g.store.RemoveGroupKeySet(ctx, fabric, req.GroupKeySetID); err != nil {
+		return nil, fmt.Errorf("core: KeySetRemove: %w", err)
+	}
+	// Bump DataVersion after a successful KeySetRemove. The store has
+	// dropped the fabric's GroupKeyMap entries that referred to the key
+	// set in the same transaction (core§11.2.7.4.1; matter.js keySetRemove
+	// filters them out of groupKeyMap).
+	g.dataVersion.Bump()
+	return nil, g.syncGroups(ctx, fabric)
+}
+
+func (g *GroupKeyManagement) handleKeySetReadAllIndices(ctx context.Context, fabric uint8) (any, error) {
+	sets, err := g.store.ListGroupKeySets(ctx, fabric)
+	if err != nil {
+		return nil, fmt.Errorf("core: KeySetReadAllIndices: %w", err)
+	}
+	// Key set 0 (the IPK) is always listed, first, whether or not the
+	// store holds a row for it. Mirrors matter.js
+	// GroupKeyManagementServer.ts:keySetReadAllIndices
+	// (`groupKeySetIds.unshift(0)` over the fabric's written key sets).
+	ids := make([]uint16, 0, len(sets)+1)
+	ids = append(ids, 0)
+	for _, s := range sets {
+		if s.GroupKeySetID == 0 {
+			continue
+		}
+		ids = append(ids, s.GroupKeySetID)
+	}
+	return KeySetReadAllIndicesResponse{GroupKeySetIDs: ids}, nil
+}
+
+// groupcastKeyEpochStartTime is EpochStartTime0 of a key set Groupcast
+// creates: 1 µs after the Matter epoch, as core§11.27.7.1.4 requires.
+// Mirrors matter.js GroupKeyManagementServer GROUPCAST_KEY_EPOCH_START_TIME
+// (MATTER_EPOCH_OFFSET_US + 1 internally, 1 on the wire).
+const groupcastKeyEpochStartTime uint64 = 1
+
+// validateKeySetID reports whether the fabric holds key set id; key set 0,
+// the IPK, always exists. Mirrors matter.js
+// GroupKeyManagementServer.validateKeySetId.
+func (g *GroupKeyManagement) validateKeySetID(ctx context.Context, fabric uint8, id uint16) (bool, error) {
+	if id == 0 {
+		return true, nil
+	}
+	_, err := g.store.GetGroupKeySet(ctx, fabric, id)
+	if errors.Is(err, store.ErrGroupKeySetNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("core: GroupKeyManagement: %w", err)
+	}
+	return true, nil
+}
+
+// createKeySetForGroupcast writes a key set for a Groupcast JoinGroup or
+// UpdateGroupKey that carried a key, bypassing KeySetWrite's validation:
+// TrustFirst, the key as EpochKey0 with EpochStartTime0 1, and the
+// MaxGroupKeysPerFabric budget. Mirrors matter.js
+// GroupKeyManagementServer.createKeySetForGroupcast.
+func (g *GroupKeyManagement) createKeySetForGroupcast(ctx context.Context, fabric uint8, id uint16, key []byte) error {
+	if err := g.enforceKeySetBudget(ctx, fabric, id); err != nil {
+		return err
+	}
+	if err := g.store.UpsertGroupKeySet(ctx, store.GroupKeySet{
+		FabricIndex: fabric, GroupKeySetID: id, SecurityPolicy: store.SecurityPolicyTrustFirst,
+		EpochKey0: slices.Clone(key), EpochStart0: groupcastKeyEpochStartTime,
+	}); err != nil {
+		return fmt.Errorf("core: GroupKeyManagement: create Groupcast key set: %w", err)
+	}
+	g.dataVersion.Bump()
+	return g.syncGroups(ctx, fabric)
+}
+
+// checkGroupKeyMapping applies the GroupKeyMap validation a Groupcast
+// binding of groupID passes through before it is written: an application
+// group id (InvalidAction) and no more than MaxGroupsPerFabric bindings on
+// the fabric (ResourceExhausted). Mirrors matter.js GroupcastServer
+// #setGroupKeyMapping, whose groupKeyMap write runs
+// GroupKeyManagementServer #validateGroupKeyMap.
+func (g *GroupKeyManagement) checkGroupKeyMapping(ctx context.Context, fabric uint8, groupID uint16) error {
+	if !isApplicationGroupID(groupID) {
+		return gkmStatusError{im.StatusInvalidAction, fmt.Sprintf("GroupKeyMap: GroupId 0x%04X is not an operational group id", groupID)}
+	}
+	existing, err := g.store.ListGroupKeyMappings(ctx, fabric)
+	if err != nil {
+		return fmt.Errorf("core: GroupKeyManagement: %w", err)
+	}
+	n := len(existing)
+	if !slices.ContainsFunc(existing, func(m store.GroupKeyMapping) bool { return m.GroupID == groupID }) {
+		n++
+	}
+	g.mu.RLock()
+	maxGroups := g.maxGroupsPerFabric
+	g.mu.RUnlock()
+	if n > int(maxGroups) {
+		return gkmStatusError{im.StatusResourceExhausted, fmt.Sprintf("GroupKeyMap: too many groups per fabric, maximum is %d", maxGroups)}
+	}
+	return nil
+}
+
+// setGroupKeyMapping binds groupID to key set keySetID on the fabric,
+// replacing an earlier binding, and brings the operational key map along.
+// Mirrors matter.js GroupcastServer #setGroupKeyMapping /
+// #syncOperationalKeyMap.
+func (g *GroupKeyManagement) setGroupKeyMapping(ctx context.Context, fabric uint8, groupID, keySetID uint16) error {
+	if err := g.checkGroupKeyMapping(ctx, fabric, groupID); err != nil {
+		return err
+	}
+	if err := g.store.SetGroupKeyMapping(ctx, store.GroupKeyMapping{FabricIndex: fabric, GroupID: groupID, GroupKeySetID: keySetID}); err != nil {
+		return fmt.Errorf("core: GroupKeyManagement: %w", err)
+	}
+	g.dataVersion.Bump()
+	return g.syncGroups(ctx, fabric)
+}
+
+// removeGroupKeyMapping drops the fabric's binding of groupID. Mirrors
+// matter.js GroupcastServer #removeGroupKeyMappings.
+func (g *GroupKeyManagement) removeGroupKeyMapping(ctx context.Context, fabric uint8, groupID uint16) error {
+	if err := g.store.RemoveGroupKeyMapping(ctx, fabric, groupID); err != nil {
+		return fmt.Errorf("core: GroupKeyManagement: %w", err)
+	}
+	g.dataVersion.Bump()
+	return g.syncGroups(ctx, fabric)
+}

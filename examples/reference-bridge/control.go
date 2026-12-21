@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 SukramJ.
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	smokedef "github.com/SukramJ/go-fabric/cluster/spec/smokecoalarm"
+
+	opdef "github.com/SukramJ/go-fabric/cluster/spec/operationalstate"
+	ovendef "github.com/SukramJ/go-fabric/cluster/spec/ovencavityoperationalstate"
+	pumpdef "github.com/SukramJ/go-fabric/cluster/spec/pumpconfigurationandcontrol"
+	rvcopdef "github.com/SukramJ/go-fabric/cluster/spec/rvcoperationalstate"
+	valvedef "github.com/SukramJ/go-fabric/cluster/spec/valveconfigurationandcontrol"
+)
+
+// Out-of-band test control, the two ways CHIP's own example apps take it:
+//
+//   - --app-pipe <path>: a named pipe carrying one JSON command per line,
+//     {"Name": "SimulateLongPress", "EndpointId": 20, ...}. This is the
+//     channel the CHIP Python certification cases drive a device through
+//     (matter_testing.py write_to_app_pipe; the apps' NamedPipeCommands),
+//     and the one matter.js serves for its own test apps
+//     (support/chip-testing/src/NamedPipeCommandHandler.ts). The command
+//     names CHIP defines are understood as CHIP defines them; the few this
+//     daemon adds for its own fleet carry the same shape.
+//   - --enable-key <hex>: arms GeneralDiagnostics TestEventTrigger with the
+//     given 16-byte enable key (cluster/core EnableTestEventTriggers), the
+//     certification mechanism for "make the device raise this condition".
+//     The SmokeCoAlarm triggers are CHIP's (src/app/clusters/
+//     smoke-co-alarm-server/SmokeCOTestEventTriggerHandler.h).
+//
+// Both are off unless their flag is given; a real deployment has neither.
+// Every applied command is logged as `apppipe.applied name=<Name>` (or
+// `apppipe.error`), which is how a driver knows it landed — a FIFO has no
+// answer channel.
+
+// pipeCommand is one decoded app-pipe line. Field names follow CHIP's JSON.
+type pipeCommand struct {
+	Name       string  `json:"Name"`
+	EndpointID uint16  `json:"EndpointId"`
+	NewState   *bool   `json:"NewState"`
+	Occupancy  *uint8  `json:"Occupancy"`
+	Device     string  `json:"Device"`
+	Operation  string  `json:"Operation"`
+	Param      *uint8  `json:"Param"`
+	Error      string  `json:"Error"`
+	Value      float64 `json:"Value"`
+	Event      string  `json:"Event"`
+	Jammed     bool    `json:"Jammed"`
+	NumPresses *uint8  `json:"MultiPressNumPresses"`
+	// ButtonID and the four times are the switch simulation's
+	// (SimulateLongPress, SimulateMultiPress; matter.js
+	// packages/testing/src/device/backchannel.ts:33-60).
+	ButtonID                *uint8 `json:"ButtonId"`
+	LongPressDelayMillis    uint32 `json:"LongPressDelayMillis"`
+	LongPressDurationMillis uint32 `json:"LongPressDurationMillis"`
+	PressedTimeMillis       uint32 `json:"MultiPressPressedTimeMillis"`
+	ReleasedTimeMillis      uint32 `json:"MultiPressReleasedTimeMillis"`
+	Unmounted               *uint8 `json:"Unmounted"`
+	DoorOpen                *uint8 `json:"DoorOpen"`
+	// SoilMoistureValue is SetSimulatedSoilMoisture's new reading (percent).
+	SoilMoistureValue *uint8 `json:"SoilMoistureValue"`
+	// Action and the event fields are WiFiDiagnostics' (wifi.go); the
+	// field names are the event fields' (wi-fi-network-diagnostics.element.ts
+	// :70-82).
+	Action                  string  `json:"Action"`
+	ReasonCode              *uint16 `json:"ReasonCode"`
+	AssociationFailureCause *uint8  `json:"AssociationFailureCause"`
+	Status                  *uint16 `json:"Status"`
+	ConnectionStatus        *uint8  `json:"ConnectionStatus"`
+}
+
+// serveAppPipe creates the FIFO (when absent) and applies every command
+// written to it until ctx ends. Each writer's close is an EOF; the pipe is
+// reopened for the next one.
+func serveAppPipe(ctx context.Context, f *fleet, path string, logger *slog.Logger) error {
+	if err := makeFIFO(path); err != nil {
+		return err
+	}
+	go func() {
+		for ctx.Err() == nil {
+			fh, err := os.OpenFile(path, os.O_RDONLY, 0) //nolint:gosec // the operator-chosen pipe path
+			if err != nil {
+				logger.Warn("apppipe.open", slog.Any("err", err))
+				return
+			}
+			readPipe(f, fh, logger) //nolint:contextcheck // each command is applied to completion; ctx only ends the reading loop
+			_ = fh.Close()
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		// Unblock a pending open by opening the write end once.
+		unblockFIFO(path)
+	}()
+	return nil
+}
+
+// readPipe applies the commands of one writer.
+func readPipe(f *fleet, r io.Reader, logger *slog.Logger) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var cmd pipeCommand
+		if err := json.Unmarshal([]byte(line), &cmd); err != nil {
+			logger.Warn("apppipe.error", slog.String("line", line), slog.Any("err", err))
+			continue
+		}
+		if err := f.applyPipeCommand(cmd); err != nil {
+			logger.Warn("apppipe.error", slog.String("name", cmd.Name), slog.Any("err", err))
+			continue
+		}
+		logger.Info("apppipe.applied", slog.String("name", cmd.Name))
+	}
+}
+
+// errUnknownPipeCommand reports a command this daemon does not implement.
+var errUnknownPipeCommand = errors.New("not a command this daemon implements")
+
+// applyPipeCommand applies one command.
+//
+//nolint:gocyclo,cyclop,funlen // a flat dispatch table: one case per command
+func (f *fleet) applyPipeCommand(cmd pipeCommand) error {
+	switch cmd.Name {
+	// --- CHIP's own names ---
+	case "SimulateLongPress":
+		return f.button.simulateLongPress(cmd.buttonPosition(), millis(cmd.LongPressDelayMillis), millis(cmd.LongPressDurationMillis))
+	case "SimulateMultiPress":
+		n := 1
+		if cmd.NumPresses != nil {
+			n = int(*cmd.NumPresses)
+		}
+		return f.button.simulateMultiPress(cmd.buttonPosition(), n, millis(cmd.PressedTimeMillis), millis(cmd.ReleasedTimeMillis))
+	case "SimulateSwitchIdle":
+		return f.button.simulateIdle()
+	case "LongPress":
+		// CHIP's smoke-co-alarm app: a long press of the test button starts
+		// the self-test (TC-SMOKECO-2.4 step 37).
+		return f.smoke.pressTestButton(context.Background())
+	case "SetUnmounted":
+		// CHIP's smoke-co-alarm app (TC-SMOKECO-2.7).
+		if cmd.Unmounted == nil {
+			return errors.New("SetUnmounted needs Unmounted")
+		}
+		// An unmounted alarm cannot detect: it expresses Inoperative until it
+		// is mounted again (TC-SMOKECO-2.7 step 8).
+		unmounted := *cmd.Unmounted != 0
+		f.smoke.update(func(s *smokedef.State) {
+			s.Unmounted, s.ExpressedState = unmounted, smokedef.ExpressedStateNormal
+			if unmounted {
+				s.ExpressedState = smokedef.ExpressedStateInoperative
+			}
+		})
+		return nil
+	case "SimulateConfigurationVersionChange":
+		// CHIP's name (TC-BRBINFO-3.2): the bridged devices' functionality
+		// changed. Every bridged device's version is raised, and the node's.
+		if f.configChange == nil {
+			return errors.New("SimulateConfigurationVersionChange: no bridge wired")
+		}
+		return f.configChange()
+	case "SetBooleanState":
+		if cmd.NewState == nil {
+			return errors.New("SetBooleanState needs NewState")
+		}
+		f.contact.reportFromDevice(*cmd.NewState)
+		return nil
+	case "SetOccupancy":
+		if cmd.Occupancy == nil {
+			return errors.New("SetOccupancy needs Occupancy")
+		}
+		f.occupancy.reportFromDevice(*cmd.Occupancy&1 != 0)
+		return nil
+	case "SetRefrigeratorDoorStatus":
+		// CHIP's all-clusters app (TC-REFALM-2.2), for the fridge.
+		if cmd.DoorOpen == nil {
+			return errors.New("SetRefrigeratorDoorStatus needs DoorOpen")
+		}
+		return f.fridge.reportDoor(*cmd.DoorOpen != 0)
+	case "SetSimulatedSoilMoisture":
+		// CHIP's all-clusters app, for the soil sensor (TC-SOIL-2.2).
+		return f.setSimulatedSoilMoisture(cmd.EndpointID, cmd.SoilMoistureValue)
+	case "OperationalStateChange":
+		// CHIP's all-clusters app routes by Device
+		// (AllClustersCommandDelegate.cpp:939-945 at the harness pin):
+		// "Generic" is its OperationalState instance, "Oven" its
+		// OvenCavityOperationalState one.
+		if cmd.Device == "Oven" {
+			return f.ovenOperation(cmd)
+		}
+		return f.washerOperation(cmd)
+	case "ErrorEvent":
+		id, ok := rvcErrors[cmd.Error]
+		if !ok {
+			return fmt.Errorf("ErrorEvent %q is not an RVC error this daemon knows", cmd.Error)
+		}
+		return f.vacuum.reportError(id)
+	case "Docked":
+		return f.vacuum.reportDocked()
+	case "Reset":
+		// matter.js RvcTestInstance "reset" also clears the selected areas.
+		if err := f.vacuum.reset(); err != nil {
+			return err
+		}
+		return f.vacuumArea.reset()
+	case "ChargerFound", "Charging":
+		return f.vacuum.reportState(rvcopdef.OperationalStateCharging)
+	case "Charged":
+		return f.vacuum.reportState(rvcopdef.OperationalStateDocked)
+
+	// --- this daemon's own fleet ---
+	case "OperationCompletion":
+		return f.washer.reportCompletion()
+	case "SetSensorValue":
+		switch cmd.Device {
+		case "humidity":
+			f.humidity.reportFromDevice(cmd.Value)
+		case "flow":
+			f.flow.reportFromDevice(cmd.Value)
+		default:
+			return fmt.Errorf("SetSensorValue: no sensor %q (humidity, flow)", cmd.Device)
+		}
+		return nil
+	case "SetLocalTemperature":
+		f.thermostat.reportTemperature(int16(cmd.Value))
+		return nil
+	case "SetLockJammed":
+		f.lock.reportJam(cmd.Jammed)
+		return nil
+	case "PumpEvent":
+		ev, ok := map[string]uint32{"DryRunning": pumpdef.EventDryRunning, "PumpBlocked": pumpdef.EventPumpBlocked}[cmd.Event]
+		if !ok {
+			return fmt.Errorf("PumpEvent %q is not DryRunning or PumpBlocked", cmd.Event)
+		}
+		return f.pump.reportEvent(ev)
+	case "SetValveState":
+		st := valvedef.ValveStateClosed
+		if cmd.Value != 0 {
+			st = valvedef.ValveStateOpen
+		}
+		f.valve.reportFromDevice(st)
+		return nil
+	case "SetSelectorMode":
+		return f.selector.reportFromDevice(uint8(cmd.Value))
+	case "SetSpeakerLevel":
+		f.speaker.reportFromDevice(uint8(cmd.Value))
+		return nil
+	case "WiFiDiagnostics":
+		// The simulated Wi-Fi link of --wifi (wifi.go): CHIP's apps have no
+		// pipe command for it, only the TestEventTrigger codes.
+		return f.wifi.pipeCommand(cmd)
+	case "MediaPlaybackState":
+		// The player's transport (--media, media.go); Operation names the
+		// PlaybackStateEnum value.
+		if f.media == nil {
+			return errors.New("MediaPlaybackState: the daemon runs without --media")
+		}
+		return f.media.setPlaybackState(cmd.Operation)
+	case "OtaProviderConsent":
+		// The test OTA provider of --ota-provider (ota_provider.go).
+		return f.otaImages.pipeCommand(cmd)
+	}
+	return fmt.Errorf("%q: %w", cmd.Name, errUnknownPipeCommand)
+}
+
+// buttonPosition is the pressed position a switch command names (ButtonId),
+// 1 when it names none.
+func (cmd pipeCommand) buttonPosition() uint8 {
+	if cmd.ButtonID == nil {
+		return 1
+	}
+	return *cmd.ButtonID
+}
+
+// millis is a command's millisecond field as a duration.
+func millis(ms uint32) time.Duration { return time.Duration(ms) * time.Millisecond }
+
+// washerOperation is CHIP's OperationalStateChange for the "Generic"
+// operational-state device — the washer here. Operations and the OnFault
+// parameter follow the all-clusters app (and matter.js's
+// AllClustersTestInstance.ts operationalStateChange).
+func (f *fleet) washerOperation(cmd pipeCommand) error {
+	if cmd.Device != "" && cmd.Device != "Generic" {
+		return fmt.Errorf("OperationalStateChange for device %q: only Generic (the washer)", cmd.Device)
+	}
+	w := f.washer
+	switch cmd.Operation {
+	case "Start", "Resume":
+		return w.reportState(opdef.OperationalStateRunning)
+	case "Pause":
+		return w.reportState(opdef.OperationalStatePaused)
+	case "Stop":
+		return w.reportState(opdef.OperationalStateStopped)
+	case "OnFault":
+		if cmd.Param == nil {
+			return errors.New("OnFault needs Param (an ErrorStateEnum value)")
+		}
+		if err := w.reportError(opdef.ErrorStateEnum(*cmd.Param)); err != nil {
+			return err
+		}
+		if opdef.ErrorStateEnum(*cmd.Param) == opdef.ErrorStateNoError {
+			// Clearing the fault resumes the cycle (matter.js
+			// AllClustersTestInstance.ts OnFault 0).
+			return w.reportState(opdef.OperationalStateRunning)
+		}
+		return nil
+	}
+	return fmt.Errorf("OperationalStateChange operation %q: %w", cmd.Operation, errUnknownPipeCommand)
+}
+
+// ovenOperation is CHIP's OperationalStateChange for the "Oven" device —
+// the oven's cavity here (TC-OVENOPSTATE-2.x drive it through the pipe,
+// TC_OpstateCommon.py:102). It mirrors
+// AllClustersAppCommandHandler::OnOvenOperationalStateChange
+// (AllClustersCommandDelegate.cpp:995-1028 at the harness pin): Start and
+// Resume set Running, Pause sets Paused, Stop sets Stopped, each directly
+// on the cluster instance; OnFault raises the error of Param, or
+// UnableToCompleteOperation without one, through OnOperationalErrorDetected
+// — which sets OperationalState to Error and emits OperationalError
+// (OperationalStateCluster.cpp:108-127).
+func (f *fleet) ovenOperation(cmd pipeCommand) error {
+	c := f.oven.cavity
+	switch cmd.Operation {
+	case "Start", "Resume":
+		return c.setState(ovendef.OperationalStateRunning)
+	case "Pause":
+		return c.setState(ovendef.OperationalStatePaused)
+	case "Stop":
+		return c.setState(ovendef.OperationalStateStopped)
+	case "OnFault":
+		id := ovendef.ErrorStateUnableToCompleteOperation
+		if cmd.Param != nil {
+			id = ovendef.ErrorStateEnum(*cmd.Param)
+		}
+		return c.setError(id)
+	}
+	return fmt.Errorf("OperationalStateChange operation %q: %w", cmd.Operation, errUnknownPipeCommand)
+}
+
+// rvcErrors maps the rvc-app's ErrorEvent names to ErrorStateEnum values
+// (CHIP examples/rvc-app, RvcAppCommandDelegate).
+var rvcErrors = map[string]rvcopdef.ErrorStateEnum{
+	"NoError":                   rvcopdef.ErrorStateNoError,
+	"UnableToStartOrResume":     rvcopdef.ErrorStateUnableToStartOrResume,
+	"UnableToCompleteOperation": rvcopdef.ErrorStateUnableToCompleteOperation,
+	"CommandInvalidInState":     rvcopdef.ErrorStateCommandInvalidInState,
+	"FailedToFindChargingDock":  rvcopdef.ErrorStateFailedToFindChargingDock,
+	"Stuck":                     rvcopdef.ErrorStateStuck,
+	"DustBinMissing":            rvcopdef.ErrorStateDustBinMissing,
+	"DustBinFull":               rvcopdef.ErrorStateDustBinFull,
+	"WaterTankEmpty":            rvcopdef.ErrorStateWaterTankEmpty,
+	"WaterTankMissing":          rvcopdef.ErrorStateWaterTankMissing,
+	"WaterTankLidOpen":          rvcopdef.ErrorStateWaterTankLidOpen,
+	"MopCleaningPadMissing":     rvcopdef.ErrorStateMopCleaningPadMissing,
+}
+
+// --- TestEventTrigger --------------------------------------------------------
+
+// SmokeCoAlarm test event triggers, CHIP's values
+// (SmokeCOTestEventTriggerHandler.h). The low 16 bits of the upper half may
+// carry an endpoint (clearEndpointInEventTrigger); this daemon has one alarm.
+const (
+	triggerGeneric                uint64 = 0x00000000_00000003
+	triggerGenericAlias           uint64 = 0xFFFFFFFF_FFF10000
+	smokeTriggerMask              uint64 = 0xFFFF0000_FFFFFFFF
+	triggerForceSmokeWarning      uint64 = 0x005c0000_00000090
+	triggerForceCOWarning         uint64 = 0x005c0000_00000091
+	triggerForceSmokeInterconnect uint64 = 0x005c0000_00000092
+	triggerForceMalfunction       uint64 = 0x005c0000_00000093
+	triggerForceCOInterconnect    uint64 = 0x005c0000_00000094
+	triggerForceLowBatteryWarning uint64 = 0x005c0000_00000095
+	triggerForceContaminationHigh uint64 = 0x005c0000_00000096
+	triggerForceContaminationLow  uint64 = 0x005c0000_00000097
+	triggerForceSensitivityHigh   uint64 = 0x005c0000_00000098
+	triggerForceSensitivityLow    uint64 = 0x005c0000_00000099
+	triggerForceEndOfLife         uint64 = 0x005c0000_0000009a
+	triggerForceSilence           uint64 = 0x005c0000_0000009b
+	triggerForceSmokeCritical     uint64 = 0x005c0000_0000009c
+	triggerForceCOCritical        uint64 = 0x005c0000_0000009d
+	triggerForceLowBatteryCrit    uint64 = 0x005c0000_0000009e
+	triggerForceUnmounted         uint64 = 0x005c0000_0000009f
+	triggerClearSmoke             uint64 = 0x005c0000_000000a0
+	triggerClearCO                uint64 = 0x005c0000_000000a1
+	triggerClearSmokeInterconnect uint64 = 0x005c0000_000000a2
+	triggerClearMalfunction       uint64 = 0x005c0000_000000a3
+	triggerClearCOInterconnect    uint64 = 0x005c0000_000000a4
+	triggerClearBatteryLevelLow   uint64 = 0x005c0000_000000a5
+	triggerClearContamination     uint64 = 0x005c0000_000000a6
+	triggerClearSensitivity       uint64 = 0x005c0000_000000a8
+	triggerClearEndOfLife         uint64 = 0x005c0000_000000aa
+	triggerClearSilence           uint64 = 0x005c0000_000000ab
+	triggerClearUnmounted         uint64 = 0x005c0000_000000ac
+)
+
+// testEventTrigger is the daemon's GeneralDiagnostics TestEventTrigger
+// handler. It mirrors what CHIP's smoke-co-alarm app does for each trigger
+// (HandleSmokeCOTestEventTrigger): set one condition, or clear it.
+func (f *fleet) testEventTrigger(_ context.Context, trigger uint64) error { //nolint:gocyclo,cyclop,funlen // a flat dispatch table: one case per trigger
+	set := func(change func(*smokedef.State)) error {
+		f.smoke.update(change)
+		return nil
+	}
+	// The generic trigger the DGGEN cases send, and the alias matter.js's
+	// test node maps onto it (TestGeneralDiagnosticsServer.ts
+	// triggerTestEvent): accepted, nothing to do (TC-DGGEN-2.1 step 9c).
+	if trigger == triggerGeneric || trigger == triggerGenericAlias {
+		return nil
+	}
+	if f.garage.testEventTrigger(trigger) || f.heater.testEventTrigger(trigger) || //nolint:contextcheck // thermo.New takes no context; its PresetStore load runs once, at construction
+		f.contact.testEventTrigger(trigger) || f.meter.testEventTrigger(trigger) ||
+		f.esa.testEventTrigger(trigger) || f.evse.testEventTrigger(trigger) || f.energyMarketTestEventTrigger(trigger) {
+		return nil
+	}
+	if handled, err := f.wifi.testEventTrigger(trigger); handled {
+		return err
+	}
+	switch trigger & smokeTriggerMask {
+	case triggerForceSmokeWarning:
+		return set(func(s *smokedef.State) { s.SmokeState = smokedef.AlarmStateWarning })
+	case triggerForceSmokeCritical:
+		return set(func(s *smokedef.State) { s.SmokeState = smokedef.AlarmStateCritical })
+	case triggerClearSmoke:
+		return set(func(s *smokedef.State) { s.SmokeState = smokedef.AlarmStateNormal })
+	case triggerForceCOWarning:
+		return set(func(s *smokedef.State) { s.CoState = smokedef.AlarmStateWarning })
+	case triggerForceCOCritical:
+		return set(func(s *smokedef.State) { s.CoState = smokedef.AlarmStateCritical })
+	case triggerClearCO:
+		return set(func(s *smokedef.State) { s.CoState = smokedef.AlarmStateNormal })
+	case triggerForceSmokeInterconnect:
+		return set(func(s *smokedef.State) { s.InterconnectSmokeAlarm = smokedef.AlarmStateWarning })
+	case triggerClearSmokeInterconnect:
+		return set(func(s *smokedef.State) { s.InterconnectSmokeAlarm = smokedef.AlarmStateNormal })
+	case triggerForceCOInterconnect:
+		return set(func(s *smokedef.State) { s.InterconnectCoAlarm = smokedef.AlarmStateWarning })
+	case triggerClearCOInterconnect:
+		return set(func(s *smokedef.State) { s.InterconnectCoAlarm = smokedef.AlarmStateNormal })
+	case triggerForceMalfunction:
+		return set(func(s *smokedef.State) { s.HardwareFaultAlert = true })
+	case triggerClearMalfunction:
+		return set(func(s *smokedef.State) { s.HardwareFaultAlert = false })
+	case triggerForceLowBatteryWarning:
+		return set(func(s *smokedef.State) { s.BatteryAlert = smokedef.AlarmStateWarning })
+	case triggerForceLowBatteryCrit:
+		return set(func(s *smokedef.State) { s.BatteryAlert = smokedef.AlarmStateCritical })
+	case triggerClearBatteryLevelLow:
+		return set(func(s *smokedef.State) { s.BatteryAlert = smokedef.AlarmStateNormal })
+	case triggerForceContaminationHigh:
+		return set(func(s *smokedef.State) { s.ContaminationState = smokedef.ContaminationStateCritical })
+	case triggerForceContaminationLow:
+		return set(func(s *smokedef.State) { s.ContaminationState = smokedef.ContaminationStateLow })
+	case triggerClearContamination:
+		return set(func(s *smokedef.State) { s.ContaminationState = smokedef.ContaminationStateNormal })
+	case triggerForceSensitivityHigh:
+		return set(func(s *smokedef.State) { s.SmokeSensitivityLevel = smokedef.SensitivityHigh })
+	case triggerForceSensitivityLow:
+		return set(func(s *smokedef.State) { s.SmokeSensitivityLevel = smokedef.SensitivityLow })
+	case triggerClearSensitivity:
+		return set(func(s *smokedef.State) { s.SmokeSensitivityLevel = smokedef.SensitivityStandard })
+	case triggerForceEndOfLife:
+		return set(func(s *smokedef.State) { s.EndOfServiceAlert = smokedef.EndOfServiceExpired })
+	case triggerClearEndOfLife:
+		return set(func(s *smokedef.State) { s.EndOfServiceAlert = smokedef.EndOfServiceNormal })
+	case triggerForceSilence:
+		// A critical alarm cannot be muted (the SmokeCoAlarm "mute" rule
+		// CHIP's smoke-co-alarm app applies; TC-SMOKECO-2.5 step 55).
+		return set(func(s *smokedef.State) {
+			if s.SmokeState != smokedef.AlarmStateCritical && s.CoState != smokedef.AlarmStateCritical {
+				s.DeviceMuted = smokedef.MuteStateMuted
+			}
+		})
+	case triggerClearSilence:
+		return set(func(s *smokedef.State) { s.DeviceMuted = smokedef.MuteStateNotMuted })
+	case triggerForceUnmounted:
+		return set(func(s *smokedef.State) { s.Unmounted = true })
+	case triggerClearUnmounted:
+		return set(func(s *smokedef.State) { s.Unmounted = false })
+	}
+	return fmt.Errorf("test event trigger 0x%016X is not one this daemon implements", trigger)
+}

@@ -1,0 +1,459 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+`go-fabric` is the **device side** of Matter as an embeddable Go library: TLV
+codec, Interaction Model, PASE/CASE, MRP over IPv6 UDP, DNS-SD, the cluster
+servers a bridge needs, and the endpoint assembler. A host application keeps
+its own device model and reaches the wire through `contract/`. It implements
+the Matter specification (currently 1.6.1) in Go and follows matter.js as its
+reference implementation — not a translation of matter.js's TypeScript, but
+its behaviour, mirrored — and that is the single most important thing to know
+before changing anything here.
+
+## Commands
+
+`make help` lists everything. The ones that matter:
+
+```sh
+make build          # go build ./...
+make test           # go test -count=1 ./...
+make race           # go test -race (needs CGO_ENABLED=1) — not optional, see below
+make lint           # gofumpt check + golangci-lint + go mod tidy -diff + go mod verify
+make fmt            # gofumpt -w .
+make ci             # build vet test lint cover-check — everything the pipeline runs
+make setup          # install the pinned gofumpt / golangci-lint, plus govulncheck
+```
+
+A single test or package:
+
+```sh
+go test ./im/... -run TestSubscribeChunking -v
+go test -race -count=1 ./secure/...
+```
+
+`make race` is a release gate, not a nicety: the session, subscription and MRP
+paths are concurrent by construction, and a race there surfaces as an
+intermittent pairing failure in a controller nobody can attach a debugger to.
+
+Guards that fail the build for reasons that are not obvious from the error:
+
+```sh
+make cover-check      # per-package statement floors in script/coverfloor/floors.go
+make reachability     # regenerates script/reachability/inventory.json …
+make reachability-check   # … and fails if the committed snapshot moved off its ratchet
+make bench-smoke      # every benchmark still builds, finds its fixture and completes
+make fuzz             # every fuzz target, iteration-budgeted (FUZZTIME=100000x)
+```
+
+`cover-check` and `reachability-check` are ratchets: when a change moves the
+number legitimately, regenerate, read the diff, and commit the new snapshot —
+adjusting the ratchet constant in the *same* commit.
+
+The chip-tool guard needs Linux. CI runs it (`.github/workflows/chiptool.yml`,
+three jobs including a control leg that separates our defects from
+environment failures); it also runs locally without exports:
+
+```sh
+make chiptool-test       # build examples/reference-bridge, commission it for real, run the chip-tool suite
+make chiptool-families   # the CSA certification families (hours; GOFABRIC_CHIP_FAMILIES=IDM,ACL narrows)
+make chiptool-setup      # optional: ../connectedhomeip at the harness image's CHIP commit (sparse)
+```
+
+Both run in matter.js's CHIP image (`CHIP_TEST_IMAGE` in the Makefile, pinned
+by digest; needs Docker and a running avahi-daemon). A host chip-tool —
+`make chiptool-extract` on arm64, the snap on amd64 — is the fallback for
+`chiptool-test`. `internal/chiptool/doc.go` has the details.
+
+## Architecture
+
+Two rules explain most of the layout.
+
+**Rich model, dumb bridge.** This module owns the Matter wire format and
+nothing about devices. Which data point becomes which cluster attribute, which
+product maps to which device type — that lives host-side, behind `contract/`.
+`contract/` therefore imports **stdlib only**: a port contract that names a
+host type drags that host's release cadence and dependency graph into this
+module, and the bridge is the one seam where that coupling is expensive.
+
+**`bridge/` is the composition root.** It depends on every other package
+(`endpoint`, `transport/udp`, `mdns`, `im`) and on no host type. The host
+supplies its topology through a `Snapshotter` callback, so the bridge never
+imports a device model. Lifecycle is `New → Start → (Reassemble) → Stop`;
+every collaborator beyond the three constructor arguments arrives through an
+`Attach…`/`Set…` call afterwards, because the host's wiring has real
+chicken-and-egg cycles (the session manager needs the listener, the bridge
+needs the manager). The cost is that `New` installs a **noop** for each
+unattached port: a half-wired bridge still binds its socket, publishes mDNS
+and answers datagrams — it just answers them wrongly. `bridge/bridge.go`'s
+package doc lists every port, in call order, with what a skip costs and
+whether it fails closed (visible) or silently (not). Read it before wiring
+anything.
+
+**`client/` is the client machinery, `controller/` the role.** The
+discovery browser, exchanges, the PASE/CASE initiator, the client
+interaction and the peer set (`client/discovery`, `client/exchange`,
+`client/handshake`, `client/interaction`, `client/peer`) serve both
+roles — `binding` and `node` use them as much as the commissioner does —
+so they sit below the roles (ADR 0026 principle 12, brief BX4); the old
+`controller/<name>` paths forward to them until v0.12.0.
+
+The request path, top to bottom:
+
+```
+transport/udp → transport/message (framing) → transport/mrp (reliability)
+  → secure/channel (session keys, privacy)
+  → bridge/receive.go → bridge/im_gate.go (the §8.5.7-style gates)
+  → im/ (Read | Write | Invoke | Subscribe | Timed)
+  → endpoint/dispatcher.go (path → endpoint → cluster, ACL + privilege checks)
+  → cluster/… (a contract.ClusterServer)
+```
+
+Where the data model comes from:
+
+- `parity/schema.json` — the embedded matter.js HEAD extract. The single copy;
+  `package parity` embeds it and the generator reads the same file.
+- `schema/clusters.go`, `schema/devicetypes.go` — **generated** from it. Never
+  hand-edit. Use `schema.DeviceTypeRevision(id)` at runtime rather than a
+  hand-written switch, so the next regeneration propagates without a second
+  edit.
+- `cluster/` — servers, hand-written, grouped by the device surface they serve
+  (`onoff/`, `cover/`, `measurement/`, …) rather than one package per cluster.
+  `cluster/core/` is the system set the root or every bridged endpoint
+  mandates. `cluster/wire/` holds wire types and command payloads.
+
+Everything outside `internal/` is public API, including `bridge/bridgetest`
+and `endpoint/endpointtest` — see `README.md` §API stability for the
+deprecation window before you rename anything. `internal/` holds only the
+one-way test seams (`bridgeseam`, `channelseam`), the shared parity-test
+support (`paritytest`) and the chip-tool suite.
+
+Scope boundaries that are decisions, not backlog — do not "fix" them:
+no Bluetooth on the device side (the commissioner speaks BLE since
+[ADR 0024](./docs/adr/0024-ble-commissioning-in-the-controller.md), concept v3),
+no Thread radio. The controller/commissioner role was a third
+until [ADR 0020](./docs/adr/0020-commissioner-and-controller-role.md)
+(accepted 2026-10-13, concept v2): it enters as `controller/` in stages;
+until a stage lands nothing outside that package changes for it.
+`docs/matterjs-comparison.md` records each with its reasoning. CSA
+certification is not pursued by this project and nothing built on it may be
+described as certified, but certifiability is a goal, tracked in
+`docs/certifiability.md` ([ADR 0011](./docs/adr/0011-certifiability-is-a-goal.md)).
+
+## matter.js is the gold standard
+
+> **Hard rule for every package in this module — `cluster/`, `bridge/`,
+> `endpoint/`, `im/`, `tlv/`, `secure/`, `transport/`, `mdns/`,
+> `commissioning/`, `store/` and the rest:** the gold standard is
+> [`matter.js`](https://github.com/matter-js/matter.js) HEAD.
+> Apache-2.0 — the licence of this module too since ADR 0023 — and the most production-tested
+> open reference stack. It is **not** certified: its own README states
+> that matter.js is not certified by the Connectivity Standards
+> Alliance, and devices built on it show up in the ecosystems as
+> uncertified test devices. The platform-specific exceptions Apple
+> Home / Google Home / Alexa apply have already been encoded into
+> matter.js's behavior + protocol layers through real interop
+> testing; we do not re-derive them, we mirror them.
+
+| Repo | Local path | Role |
+| --- | --- | --- |
+| matter.js | `../matter.js/` | Matter Core implementation: schema (`packages/model`), wire codec (`packages/types`), behavior layer (`packages/node/src/behaviors`), device types (`packages/node/src/devices`), protocol engine (`packages/protocol`). The single Matter-side gold standard. |
+| connectedhomeip ("chip") | `../connectedhomeip/` | The CSA reference implementation, checked out at the CHIP commit of the harness image by `make chiptool-setup` (sparse: the YAML and Python cases and their runners, `examples/chip-tool/` and `src/`). Not a second gold standard — matter.js remains the one. It is the **authority on tool and controller behaviour that matter.js does not model**: chip-tool's own argument handling (`examples/chip-tool/`), the access-control and read-client semantics already cited across `bridge/` and `im/` (`src/access/AccessControl.cpp`, `src/app/ReadClient.cpp`), and the source of every error string a chip-tool run prints. |
+
+**When chip-tool behaves unexpectedly, read its source, not its output.**
+The suite under `internal/chiptool/` and the CI control leg both drive the
+chip-tool binary from `connectedhomeip/chip-cert-bins`, whose sources are
+the local checkout above. Its argument parsing, its address handling and
+its storage initialisation each rejected a plausible-looking invocation
+during the control leg's bring-up, and every one of those rejections is a
+readable line in `examples/chip-tool/` — the messages
+(`Unknown cluster or command set`, `Unsupported address`,
+`ExamplePersistentStorage.cpp` init failures) are grep-able strings there.
+Reading the tree beats inferring the contract from a CI log, and beats
+assuming a convention.
+
+[`home-assistant-matter-bridge`](https://github.com/Nabu-Casa/home-assistant-matter-bridge)
+(Apache-2.0, local at `../home-assistant-matter-bridge/`) is one
+specific consumer of matter.js. Useful as an occasional helper
+reference for "how does a real bridge wire its Aggregator + bridged
+devices end-to-end?", but **not** a gold standard — it carries
+Home-Assistant-specific shims (Entity-Domain → Cluster mapping, HA
+Device Registry as data source) that do not translate here. When in
+doubt, pull the pattern from matter.js itself, not from ha-bridge.
+
+**What this module is.** go-fabric implements the Matter specification
+(currently 1.6.1) in Go. It is not a port of matter.js's TypeScript code; it
+follows matter.js because matter.js is production-hardened against the
+ecosystems (Apple Home, Google Home, Alexa, …), and that hardening is what we
+adopt. matter.js is our executable specification: where its production-hardened
+behaviour departs from the spec text, we follow matter.js and record the
+departure. The spec still defines what is mandatory. The order of authority:
+
+1. **matter.js HEAD** decides wherever it models something. Schema values are
+   taken verbatim (`parity/schema.json`), and implemented behaviour is
+   mirrored — the same defaults, the same constraints, the same status codes,
+   the same wire shape, the same order of attributes / commands / events.
+   Where the spec text and matter.js's behaviour diverge, matter.js wins; a
+   deliberate exception is a `by_design.md` entry.
+2. **connectedhomeip** decides where matter.js leaves a behaviour open, and is
+   the authority on tool and controller behaviour matter.js does not model.
+3. **The specification** is the frame both are read against; it is never
+   committed (CSA licence).
+
+**Scope.** Everything the spec makes mandatory (certifiability,
+[ADR 0011](./docs/adr/0011-certifiability-is-a-goal.md)) plus what matter.js
+implements. Going beyond matter.js is allowed when justified and recorded in
+the *Ahead of matter.js* register (Workflow step 5).
+
+**Tests.** Three sources secure the module against devices and ecosystems
+nobody has tried: matter.js's tests, ported by meaning rather than line by
+line (`script/testparity/`); the chip-tool suite and the CSA certification
+cases (`internal/chiptool/`); and this module's own tests.
+
+TypeScript idioms (decorators, `Behavior.with(...)` mixins, `Promise<T>`)
+translate to Go idioms (struct-with-methods, `context.Context`, goroutines).
+Where the Go translation forces a different surface, the Go code calls out the
+matter.js function it mirrors in a comment + the contract it enforces.
+
+### Workflow
+
+1. **Before writing any fix or feature, read the corresponding matter.js
+   source.** Likely paths:
+   - schema constant / cluster revision / attribute id →
+     `../matter.js/packages/model/src/standard/elements/<name>.element.ts`
+   - cluster behavior (defaults, mandatory attributes, conformance
+     checks) → `../matter.js/packages/node/src/behaviors/<name>/`
+   - device type (DeviceTypeList revision, mandatory cluster set) →
+     `../matter.js/packages/node/src/devices/<name>.ts`
+   - bridge composition pattern → `../matter.js/packages/node/src/devices/aggregator.ts`
+     and `../matter.js/packages/node/src/devices/bridged-device.ts`
+     (ha-bridge's `packages/backend/src/matter/` is a useful
+     supplementary read but is not the gold standard)
+   - wire codec, IM messages, sigma → `../matter.js/packages/types/src/tlv/`
+     and `../matter.js/packages/protocol/src/`
+2. **Cite the matter.js path + function in the Go code**
+   (`// Mirrors matter.js packages/node/src/behaviors/.../FooBehavior.ts:bar`)
+   so the provenance survives drift. PR descriptions quote it too.
+3. **Every change updates the parity tests** — the `*parity_matterjs_test.go`
+   files across `cluster/`, `tlv/`, `im/`, `mdns/` and `schema/`. The schema
+   snapshot at `parity/schema.json` is the matter.js HEAD pin; the wire-byte
+   fixtures under `tlv/testdata/` and `im/testdata/` lock the codec's wire
+   shape (regenerate with the scripts in `notes/parity/matter/`). New
+   cluster-server tests add a parity case; PRs without parity coverage are
+   rejected.
+4. **Deliberate divergences are documented in `notes/parity/by_design.md`** —
+   and the same divergence on a non-trivial scale gets an ADR under
+   `docs/adr/`. Examples of valid divergences: a TypeScript-only optimisation
+   that would fight Go's GC, a Decorator pattern that has no Go equivalent.
+   Examples of invalid divergences: hand-coding cluster revisions, attribute
+   IDs, constraint defaults, Apple-Home-required tag patterns — those go
+   verbatim from matter.js. A gap that is *not* deliberate belongs in
+   `notes/parity/matter_behaviour_findings.md` instead; closing one removes it
+   from that list.
+5. **Ahead of matter.js is allowed — documented, then reconciled.** matter.js
+   is the reference for what it models, never a veto on what it does not.
+   Schema values still come from it verbatim, and behaviour it implements is
+   mirrored; but where it leaves a behaviour unimplemented — a feature its
+   server declines, a cluster it gives no server logic — this module may
+   implement it, with connectedhomeip as the behavioural authority and its
+   tests as the parity cases. Every such implementation is an entry in the
+   *Ahead of matter.js* register at the head of `notes/parity/by_design.md`:
+   the **matter.js marker** (the line at the pin that shows the gap, e.g.
+   `ThermostatServer.ts:82`, "MatterScheduleConfiguration: This feature is not
+   implemented yet"), the source the behaviour follows, and the entry that
+   describes it. At every pin lift each marker is re-read at the new pin. A
+   marker that no longer holds is the verdict **caught up** in
+   `notes/parity/pin-lifts.md`, and the implementations are reconciled: read
+   matter.js's, compare it with ours, adopt matter.js's behaviour where they
+   differ — or record the difference as an ordinary divergence with its
+   reason — move the parity tests onto matter.js, and close the register row.
+6. **Behavioral-parity contract + standing guards.** Ongoing parity is held by
+   the build- and test-time guards catalogued in
+   [`docs/matter-parity-contract.md`](./docs/matter-parity-contract.md)
+   — schema parity tests, the behavioural negative-write parity table,
+   wire-codec fixtures, and the `by_design.md` divergence catalogue — not by
+   periodically regenerated audit reports. Every change reads matter.js / chip
+   first, mirrors behaviour (not just schema), cites the source, and extends
+   the relevant guard.
+
+### Where the host's obligation begins
+
+`contract/` is the boundary. Everything on this side of it mirrors matter.js
+and is covered by the guards above. Everything on the far side — the device
+projection — is the host's decision and the host's own gold standard.
+[OpenCCU-Loom](https://github.com/SukramJ/openccu-loom), the reference
+consumer, mirrors `aiohomematic` there; the two reference layers do not
+overlap, and CCU wire knowledge never enters this module.
+
+### Work that starts in a host
+
+Matter rules live here. A rule decided while working in a host — how this
+module treats matter.js, what a server must do, how a divergence is recorded
+— is written into this file or `notes/parity/` in this repository, not only
+into the host's notes; the host's own documents point here.
+
+Implementation this module needs is handed over in a go-fabric issue complete
+enough to continue here without the host session's context: why (the host's
+need, in the module's terms), the verified sources with `file:line` at the
+pins (matter.js at `parity/schema.json` → `matter.sourceCommit`,
+connectedhomeip at the harness commit), the scope and the port or facade
+shape, the parity tests to port, the `by_design.md` row it adds, acceptance
+criteria, what stays host-side, and the open questions. The host's own
+follow-up is a separate issue in the host repository that references this
+one. A host does not implement in this module from its own session.
+
+---
+
+## Regenerate the Matter schema from matter.js HEAD
+
+The whole pipeline lives here: the extractor
+(`script/extract-from-matter-js.ts`), the snapshot it produces
+(`parity/schema.json`) and the generators (`script/generate_matter_schema.go`
+for `schema/`, `script/clustergen` for the cluster definitions under
+`cluster/spec/`, [ADR 0013](./docs/adr/0013-generated-cluster-definitions.md),
+`script/devicegen` for the device types under `device/`,
+[ADR 0018](./docs/adr/0018-device-layer-and-node-facade.md)).
+
+```sh
+cd ../matter.js/packages/model && npm run build   # once, per matter.js checkout
+cd -
+make generate-matter-schema                       # extract + generate + gofumpt
+```
+
+`make generate-matter-schema` does both halves: it copies the extractor into
+the matter.js tree (so its bare `@matter/model` import resolves), runs it —
+transpiled by the checkout's esbuild when node cannot strip TypeScript types —
+removes the copy even on failure, then regenerates `schema/clusters.go`,
+`schema/devicetypes.go`, the `SchemaSnapshotSHA256` provenance constant and
+the committed cluster definitions (`go run ./script/clustergen`; which
+clusters is `script/clustergen/clusters.go`) and then the device types
+(`go run ./script/devicegen`; which device types is
+`script/devicegen/devicetypes.go`, every other snapshot device type named in
+its `excluded` list). Override the checkout with
+`MATTERJS_DIR=…` if it is not at `../matter.js`.
+
+Refreshing the snapshot is a **review decision** — it changes what upstream
+says. Propagating it into Go is mechanical. Run the two consciously, not as
+one habit.
+
+Then `go test ./schema/...`. `TestMatterSchemaSnapshotHashMatchesEmbedded`
+fails when the generation half was skipped, and
+`TestParityCodeMatchesGeneratedSchema` flags every cluster whose hand-coded
+revision constant has drifted from the new schema. Update those constants to
+match. `go test ./script/clustergen/...` fails when a committed cluster
+definition is stale, and generates and compiles every cluster of the new
+snapshot. `go test ./script/devicegen/...` fails when a committed device file
+is stale or a new snapshot device type is in neither of its lists.
+
+The new snapshot must also pass the CHIP data model cross-check
+(`make chipdm-check`, [ADR 0015](./docs/adr/0015-chip-data-model-read-at-run-time.md)):
+it compares the whole snapshot with connectedhomeip's `data_model/<version>`
+XML, the model the CSA's Python cases judge a device by, read at test time
+from the `make chiptool-setup` checkout (CI fetches its own), and fails on a
+difference `internal/chipdm/acknowledged.go` does not classify and on an
+entry that no longer applies. A new Matter revision also moves
+`CHIP_DATA_MODEL_VERSION` in the Makefile; `make chipdm-report` rewrites
+[`docs/chip-datamodel-crosscheck.md`](./docs/chip-datamodel-crosscheck.md).
+Never commit the XML or anything extracted from it — its CSA notice forbids
+publishing and derivative works. Classify what moved — never acknowledge a
+difference to make the test pass.
+
+A host application that pins its own copy of these bytes (the reference daemon
+does, to keep a schema change from arriving unnoticed in a dependency bump)
+updates that pin after the snapshot lands here, not before.
+
+## Which model does which work
+
+Set on 2026-10-10. The rule follows from the parity discipline above: a
+statement about matter.js or chip behaviour that lands in the repo is cited
+later as fact, so the work that produces such statements gets the strongest
+model, and the work a guard checks may use a cheaper one.
+
+| Work | Model |
+| --- | --- |
+| Analysis, planning, parity audits, reviews; anything written into `notes/parity/by_design.md`, the findings register, an ADR, or a `// Mirrors matter.js …` comment; rebases and merge conflicts where upstream may have overtaken the change; `secure/`, `commissioning/`, ACL and the four `cluster/core` servers ADR 0013 skips | **Fable** (the default for this repo) |
+| Implementation of a finished plan with guards behind it: a tranche of generated servers after the first exists as the pattern, a server migration whose parity tests already hold the definition against the snapshot, a CHANGELOG entry for a finished diff | **Opus** (also what fast mode runs on) |
+| Work a test or generator checks immediately: `make generate-matter-schema`, `gofumpt`, regenerating a ratchet, adding a parity case to an existing pattern; search and first reading of a source tree whose result a stronger model or the owner reads again | **Sonnet**, including as the model of a delegated search subagent |
+
+Sonnet never writes a fact about matter.js or chip into the repo, and never
+touches the security-relevant paths named in the first row. When in doubt
+about which row a task is in, it is in the first. One owner-decided
+exception: the behaviour-test ports of phase 18 (concept v5, E.0 18.1,
+2026-10-19) are Opus work on those paths too, with Fable reading every
+cited fix line against the pin before the pull request merges.
+
+## Token use
+
+Set by the owner on 2026-10-14 ("Wichtig ist mir eine effiziente Nutzung
+der Token"). A wave costs on the order of half a million to a million
+tokens per implementing agent before the owner's review; the rules below
+are what keeps that from doubling.
+
+- **Read slices, not files.** `sed -n a,bp`, `grep -n` with a tight
+  pattern and `head`; a whole file only when the task is the file. Never
+  re-read what is already in context; cite the earlier read.
+- **Delegate first reads.** A source tree's inventory (matter.js, chip,
+  this repo) is a Sonnet read written to a `read-*.md` with `file:line`
+  for every fact; the owner spot-checks the load-bearing lines and
+  verifies every matter.js or chip fact before it enters a brief, an ADR
+  or `notes/parity/` — Sonnet's result is a map, never a citation.
+- **Logs by their summary.** Guards run in the background with a summary
+  log (HEAD before and after, one `exit` line per guard); read the
+  summary, and open a guard's log only on failure, with `grep` for
+  `FAIL`, `DATA RACE`, `_test.go:` and the error strings — never `cat`.
+  The same for CI: the job log is fetched once to a file and grepped.
+- **One turn, every independent call.** Reads, checks and background
+  starts that do not depend on each other go out together; a wait is a
+  `Monitor` or an `until` loop in the background, not polling by hand.
+- **Short artefacts.** A brief names decisions and sections, not
+  prose; a report follows the fixed shape (per §, guards with HEAD,
+  differences, decisions, left out, questions, `by_design` candidates);
+  a `by_design` entry is one paragraph with the citations and one
+  sentence of reasoning; status messages to the owner are short, outcome
+  first, in German.
+- **Skip what cannot have changed.** No chip-tool run when the daemon's
+  composition and FeatureMap did not move; no schema regeneration for a
+  comment change; no second guard run for a notes-only commit — say
+  what was skipped and why.
+- **Edit by script.** Several replacements in several files are one
+  scripted call with asserted anchors, not a chain of interactive
+  edits; a generated file is regenerated, never patched.
+- **Agents read what the brief names.** An implementing agent gets the
+  file list and the pinned sources in the brief, reads those, and reports
+  in the fixed shape; it does not survey the tree. One agent per brief;
+  two agents only on disjoint paths, and the chip-tool harness is one
+  agent's at a time.
+
+## Documentation
+
+`docs/` is the developer and architect documentation and is published as
+the GitHub Pages site (`mkdocs.yml`, `.github/workflows/pages.yml`;
+`mkdocs build --strict` runs on every pull request that touches it).
+Write it for someone who embeds or evaluates the module: what it does,
+how to wire it, what it guarantees — every behavioural claim checkable
+against the code. A link from a page to a file outside `docs/` is an
+absolute GitHub URL (the strict build rejects relative ones). Planning
+concepts move to `docs/history/` once executed (not published); owner
+test plans, briefs, audits and parity registers live under `notes/`.
+A change that alters behaviour a page describes updates the page in the
+same pull request.
+
+## Conventions worth knowing before the linter tells you
+
+- Every new `.go` file opens with the Apache-2.0 header, or
+  `TestLicenseHeaderOnEveryGoFile` fails naming it:
+
+  ```go
+  // SPDX-License-Identifier: Apache-2.0
+  // Copyright (C) 2026 SukramJ.
+  ```
+- **No cgo.** The module builds with `CGO_ENABLED=0`; only the race-enabled
+  test run turns it on.
+- Six direct dependencies and one tool (`golang.org/x/exp/cmd/apidiff`,
+  the API-break guard, concept v6 decision 0.2). Every further dependency
+  is a decision, not a convenience: MIT / Apache-2.0 / BSD only, and it
+  updates `THIRD-PARTY-NOTICES.md` (plus `licenses/` when the licence text
+  must travel); `go mod tidy -diff` in `make lint` keeps the list honest.
+- User-visible changes get a `CHANGELOG.md` entry under `[Unreleased]`. A
+  break that appears only in a commit message has not been announced — see
+  `README.md` §"How a consumer learns about a break".

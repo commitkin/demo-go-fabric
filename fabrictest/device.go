@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 SukramJ.
+
+package fabrictest
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"strconv"
+	"sync"
+
+	_ "modernc.org/sqlite" // the device's SQLite stores with Options.StoreOnDisk (node.Store.DB)
+
+	"github.com/SukramJ/go-fabric/bridge"
+	"github.com/SukramJ/go-fabric/client/discovery"
+	"github.com/SukramJ/go-fabric/client/peer"
+	"github.com/SukramJ/go-fabric/endpoint"
+	epmem "github.com/SukramJ/go-fabric/endpoint/memstore"
+	"github.com/SukramJ/go-fabric/internal/bridgeseam"
+	"github.com/SukramJ/go-fabric/internal/inflight"
+	"github.com/SukramJ/go-fabric/internal/nodeseam"
+	"github.com/SukramJ/go-fabric/mdns"
+	"github.com/SukramJ/go-fabric/node"
+	"github.com/SukramJ/go-fabric/store"
+	"github.com/SukramJ/go-fabric/store/memstore"
+	"github.com/SukramJ/go-fabric/transport/udp"
+)
+
+// Defaults of a device's commissioning configuration — the passcode and
+// discriminator chip-tool's examples and the module's own tests pair with.
+const (
+	DefaultPasscode      uint32 = 20202021
+	DefaultDiscriminator uint16 = 3840
+	// DefaultPBKDFIterations is the SPAKE2+ iteration count of a device:
+	// spake2's minimum, so a test does not spend its time in PBKDF2.
+	DefaultPBKDFIterations = 1000
+)
+
+// defaultSalt is the SPAKE2+ salt of a device.
+var defaultSalt = []byte("SPAKE2P Key Salt")
+
+// Topology is what [Site.AddDevice] builds: the endpoints the device
+// serves and any change to the node's configuration.
+type Topology struct {
+	// Bridged are the endpoints the node's Aggregator serves, added in
+	// order before the node starts (node.Aggregator.Add) — the device
+	// endpoints of matter.js's MockSite.addDevice. An endpoint's cluster
+	// servers are the ones the test holds, so it changes them locally
+	// between interactions ([Device.Act]); a restarted device serves the
+	// same servers again.
+	Bridged []node.Endpoint
+	// Snapshotter, when set, is the host topology the node serves in place
+	// of its Aggregator (node.Config.Topology): a host test hands its own
+	// assembler here — endpointtest.NewEmptySnapshotter is the empty one.
+	// Bridged must then be empty.
+	Snapshotter bridge.Snapshotter
+	// Configure, when set, edits the node's configuration after the site
+	// filled it in and before node.New, on every start: a passcode, an
+	// advertiser of the test's own, the network listen address on loopback,
+	// an OTA requestor. Changing Clock or Store breaks the site's promises.
+	Configure func(cfg *node.Config)
+	// Prepare, when set, runs with the node after node.New and before its
+	// Start, on every start: what a host wires on the node before it comes
+	// online — an observer of its bindings (node.Node.Bindings) that must
+	// see what the start resolves. The counterpart of a matter.js test
+	// acting on a MockServerNode created with `online: false` before
+	// node.start().
+	Prepare func(n *node.Node)
+}
+
+// Device is an in-process Matter node of a site — a node.Node with its
+// own store, a host address on the site's network and a DNS-SD record set
+// the site answers queries from. It mirrors what matter.js's
+// MockServerNode exposes to a test (packages/node/src/testing/mock-server-node.ts):
+// the node, its store, its endpoints, local access to its servers
+// ([Device.Act]) and a restart on the same storage
+// (MockSite.storageFor, mock-site.ts:212). It is safe for concurrent use.
+type Device struct {
+	site  *Site
+	index int
+	topo  Topology
+	// base is the program's own configuration of [Site.AddNode]; nil for
+	// [Site.AddDevice], whose configuration the site builds.
+	base *node.Config
+	// store is the device's persistence, kept across restarts: in memory
+	// (store/memstore, endpoint/memstore), or with Options.StoreOnDisk a
+	// SQLite file the node opens the stores on.
+	store node.Store
+
+	// actMu serialises Act with Start, Stop and Restart.
+	actMu sync.Mutex
+
+	// mu guards addr, adv, cfg, n, names and running.
+	mu      sync.Mutex
+	n       *node.Node
+	adv     mdns.Advertiser
+	addr    *net.UDPAddr
+	cfg     node.Config
+	running bool
+	// names is the client stack's DNS-SD cache, answered by the site;
+	// built at the first start with node.Client.Enabled, kept across
+	// restarts and closed with the site.
+	names *discovery.Names
+	// group counts the work in hand of every node the device runs
+	// (internal/inflight), kept across restarts.
+	group *inflight.Group
+}
+
+// clientPort is the port of a device's client socket on its host address
+// of the in-memory network: the node's client stack initiates from a
+// socket of its own (node/client.go), apart from the server socket on
+// udp.MatterPort.
+const clientPort = udp.MatterPort + 1
+
+// AddDevice builds a device serving topo, starts it and returns it. The
+// device is uncommissioned, its commissioning window open; it stops when
+// the site closes. A device that fails to build fails the test.
+func (s *Site) AddDevice(topo Topology) *Device {
+	s.tb.Helper()
+	if topo.Snapshotter != nil && len(topo.Bridged) > 0 {
+		s.tb.Fatal("fabrictest: Topology.Bridged with a Snapshotter: the node has no Aggregator to add them to")
+	}
+	return s.addDevice(topo, nil)
+}
+
+// AddNode builds a device from a program's own node configuration — the
+// one its daemon composes for node.New — starts it and returns it, so the
+// test runs the program's composition on the site. The site puts its own
+// parts in: its network (the node's listen address and, with
+// cfg.Client.Enabled, its client socket and DNS-SD cache), its clock with
+// the host's in-flight counters, an advertiser whose records the site
+// answers DNS-SD with, the site's logger when cfg has none, and a store of
+// its own when cfg.Store states none (the program's store, a Path or a
+// DB, stays the program's). TCP and the re-announcement are off on the
+// site. The device serves cfg.Topology or the node's Aggregator, empty
+// until the test adds to it ([Device.Act]); a restart builds the node from
+// cfg again. matter.js's MockSite.addNode builds a plain ServerNode from the
+// test's own options in the site's environment (mock-site.ts:59-106 at
+// 862ad75f). A node that fails to build fails the test.
+func (s *Site) AddNode(cfg node.Config) *Device {
+	s.tb.Helper()
+	return s.addDevice(Topology{}, &cfg)
+}
+
+func (s *Site) addDevice(topo Topology, base *node.Config) *Device {
+	s.tb.Helper()
+	d := &Device{site: s, index: s.index(), topo: topo, base: base}
+	d.group = s.newGroup("device " + strconv.Itoa(d.index))
+	var db *sql.DB
+	if base != nil && (base.Store.Path != "" || base.Store.DB != nil || base.Store.Credentials != nil || base.Store.Endpoints != nil) {
+		d.store = base.Store
+	} else if s.opts.StoreOnDisk {
+		path := filepath.Join(s.dir, "device"+strconv.Itoa(d.index)+".db")
+		var err error
+		if db, err = sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"); err != nil {
+			s.tb.Fatalf("fabrictest: device store: %v", err)
+		}
+		d.store = node.Store{DB: db}
+	} else {
+		d.store = node.Store{Credentials: memstore.New(), Endpoints: epmem.New()}
+	}
+	s.mu.Lock()
+	s.devices = append(s.devices, d)
+	s.mu.Unlock()
+	s.onClose(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		defer cancel()
+		_ = d.Stop(ctx)
+		if db != nil {
+			_ = db.Close()
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		s.tb.Fatalf("fabrictest: device %d: %v", d.index, err)
+	}
+	return d
+}
+
+// Index is the device's host index on the site, from 1.
+func (d *Device) Index() int { return d.index }
+
+// Start builds the node again on the device's store and starts it. A
+// running device is an error.
+func (d *Device) Start(ctx context.Context) error {
+	d.actMu.Lock()
+	defer d.actMu.Unlock()
+	d.mu.Lock()
+	running := d.running
+	d.mu.Unlock()
+	if running {
+		return errors.New("fabrictest: the device is running")
+	}
+	// Building the node is the device's work in hand until its own start
+	// counts itself: a restart under an outer Site.Run must not let the
+	// clock run — the controllers' subscription timeouts with it — while
+	// node.New assembles the endpoints (the TestLiveSustainedSurvivesRestart
+	// flake, brief CG §3). It is a node.build, which holdBudget does not
+	// end: the build waits on no clock and under -race on a loaded machine
+	// takes longer than a second.
+	d.group.Enter(inflight.NodeBuild)
+	building := true
+	defer func() {
+		if building {
+			d.group.Leave(inflight.NodeBuild)
+		}
+	}()
+	cfg := d.config()
+	n, err := node.New(cfg) //nolint:contextcheck // node.New takes no context; the node's own work runs on its own
+	if err != nil {
+		return fmt.Errorf("node: %w", err)
+	}
+	// operational is the bridge's socket on the in-memory network, which
+	// the node's group messages leave through once it started.
+	var operational *udp.Listener
+	if nw := d.site.net; nw != nil {
+		addr := hostAddr(d.index)
+		if !bridgeseam.UseListener(n.Bridge(), func() (*udp.Listener, error) {
+			l, err := nw.listen(addr, d.group)
+			operational = l
+			return l, err
+		}) {
+			return errors.New("fabrictest: the in-memory network carries UDP only (node.Network.TCP.Incoming is set)")
+		}
+	}
+	n.Bridge().AttachOperationalResolver(siteResolver{d.site})
+	if agg := n.Aggregator(); agg != nil {
+		for _, ep := range d.topo.Bridged {
+			if err := agg.Add(ctx, ep); err != nil {
+				return fmt.Errorf("aggregator: %w", err)
+			}
+		}
+	}
+	if d.topo.Prepare != nil {
+		d.topo.Prepare(n)
+	}
+	// Under Site.Run: the node's start re-establishes its former
+	// subscriptions and waits for each peer's StatusResponse on a timer
+	// of the site's clock (bridge.ReestablishFormerSubscriptions), and a
+	// fake clock moves only while the site paces it — a start called
+	// directly would wait forever on a response that never comes.
+	if err := d.site.Run(ctx, func(ctx context.Context) error {
+		// The node's Start counts its own work from here.
+		building = false
+		d.group.Leave(inflight.NodeBuild)
+		return n.Start(ctx)
+	}); err != nil {
+		return fmt.Errorf("start: %w", err)
+	}
+	if operational != nil {
+		// The node's group sender opened a kernel socket of its own
+		// (node/groupsend.go); on the in-memory network its group messages
+		// leave through the bridge's socket instead (multicast.go).
+		n.Groups().SetTransport(operational)
+	}
+	addr, err := net.ResolveUDPAddr("udp", n.Bridge().LocalAddr())
+	if err != nil {
+		_ = n.Stop(ctx)
+		return fmt.Errorf("address: %w", err)
+	}
+	d.mu.Lock()
+	d.n, d.adv, d.addr, d.cfg, d.running = n, cfg.Advertiser, addr, cfg, true
+	d.mu.Unlock()
+	return nil
+}
+
+// config is the node's configuration: the site's defaults, then
+// Topology.Configure; for [Site.AddNode] the program's configuration with
+// the site's parts put in.
+func (d *Device) config() node.Config {
+	if d.base != nil {
+		return d.programConfig()
+	}
+	i := strconv.Itoa(d.index)
+	cfg := node.Config{
+		Network: node.Network{Listen: "[::1]:0", DisableReannounce: true},
+		Commissioning: node.Commissioning{
+			Passcode: DefaultPasscode, Discriminator: DefaultDiscriminator,
+			PBKDFIterations: DefaultPBKDFIterations, Salt: defaultSalt,
+		},
+		ProductDescription: node.ProductDescription{VendorID: 0xFFF1, ProductID: 0x8001},
+		BasicInformation: node.BasicInformation{
+			VendorName: "go-fabric", ProductName: "fabrictest device", NodeLabel: "device" + i, SerialNumber: "FT-" + i,
+			HardwareVersion: 1, HardwareVersionString: "1", SoftwareVersion: 1, SoftwareVersionString: "1",
+		},
+		Store:      d.store,
+		Advertiser: mdns.NewNoop(),
+		Topology:   d.topo.Snapshotter,
+		Logger:     d.site.log,
+		Clock:      d.site.hostClock(d.group),
+	}
+	if d.topo.Configure != nil {
+		d.topo.Configure(&cfg)
+	}
+	if cfg.Advertiser == nil {
+		cfg.Advertiser = mdns.NewNoop()
+	}
+	if cfg.Client.Enabled {
+		d.siteClient(&cfg)
+	}
+	return cfg
+}
+
+// programConfig is [Site.AddNode]'s configuration: the program's, with
+// the site's network, clock, advertiser, logger and store put in.
+func (d *Device) programConfig() node.Config {
+	cfg := *d.base
+	cfg.Store = d.store
+	cfg.Network.Listen = "[::1]:0"
+	cfg.Network.DisableReannounce = true
+	cfg.Network.TCP = node.TCPConfig{}
+	cfg.Advertiser = mdns.NewNoop()
+	if cfg.Logger == nil {
+		cfg.Logger = d.site.log
+	}
+	cfg.Clock = d.site.hostClock(d.group)
+	if cfg.Client.Enabled {
+		cfg.Client.Names, cfg.Client.Listen = nil, ""
+		d.siteClient(&cfg)
+	}
+	return cfg
+}
+
+// siteClient puts the node's client stack onto the site: its DNS-SD
+// cache asks the site (as a Controller's does, mdns.go), and on the
+// in-memory network its socket is the device's host address on
+// clientPort (on loopback a real socket on [::1]). A Names the topology
+// set stays the topology's.
+func (d *Device) siteClient(cfg *node.Config) {
+	if cfg.Client.Names == nil {
+		d.mu.Lock()
+		if d.names == nil {
+			d.names = discovery.NewNames(newQueryConn(d.site), d.site.log)
+			names := d.names
+			d.site.onClose(func() { _ = names.Close() })
+		}
+		cfg.Client.Names = d.names
+		d.mu.Unlock()
+	}
+	nw := d.site.net
+	if nw == nil {
+		if cfg.Client.Listen == "" {
+			cfg.Client.Listen = "[::1]:0"
+		}
+		return
+	}
+	addr := hostAddr(d.index)
+	addr.Port = clientPort
+	nodeseam.UseClientListener(cfg, func() (*udp.Listener, error) { return nw.listen(addr, d.group) })
+}
+
+// Peers is the node's client stack ([node.Node.Peers]): the nodes of its
+// fabrics it reaches as a client, on the site. Nil unless the topology's
+// Configure set node.Client.Enabled.
+func (d *Device) Peers() *peer.Set { return d.Node().Peers() }
+
+// Stop stops the node; its store and address stay the device's. A
+// stopped device is not an error.
+func (d *Device) Stop(ctx context.Context) error {
+	d.actMu.Lock()
+	defer d.actMu.Unlock()
+	d.mu.Lock()
+	n, running := d.n, d.running
+	d.running = false
+	d.mu.Unlock()
+	if !running {
+		return nil
+	}
+	if err := d.site.Run(ctx, n.Stop); err != nil { // the stop's own timers on the site's clock, as Start
+		return err
+	}
+	// The stop's CloseSession farewells are in the network or in the
+	// controllers' hands when it returns: Stop returns once they handled
+	// them, so a request a test sends next does not go out on a session
+	// its controller is about to learn the device ended (the
+	// TestHostStatementName flake, brief CG §0.4). The clock stands
+	// meanwhile: a Restart under an outer Site.Run would otherwise let
+	// the controllers' reconnection timers run while the device is down.
+	return d.site.drain(ctx, d.group)
+}
+
+// Restart stops the node and starts a new one on the same store and
+// address, serving the same topology: what survives is what the node
+// persisted — fabrics, ACL, subscriptions, endpoint numbers.
+func (d *Device) Restart(ctx context.Context) error {
+	if err := d.Stop(ctx); err != nil {
+		return fmt.Errorf("fabrictest: stop: %w", err)
+	}
+	return d.Start(ctx)
+}
+
+// Node is the running node; after a [Device.Restart] it is the new one.
+func (d *Device) Node() *node.Node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.n
+}
+
+// Bridge is the node's bridge.
+func (d *Device) Bridge() *bridge.Bridge { return d.Node().Bridge() }
+
+// Store is the node's credential store: fabrics, ACL, groups,
+// subscriptions and settings — a store/memstore, or with
+// Options.StoreOnDisk SQLite's store.Store.
+func (d *Device) Store() store.Port { return d.Node().Store() }
+
+// Addr is the device's UDP address: its host address on the in-memory
+// network, its socket's on loopback.
+func (d *Device) Addr() *net.UDPAddr {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return cloneAddr(d.addr)
+}
+
+// Passcode is the device's setup passcode.
+func (d *Device) Passcode() uint32 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.Commissioning.Passcode
+}
+
+// Discriminator is the device's commissioning discriminator.
+func (d *Device) Discriminator() uint16 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.Commissioning.Discriminator
+}
+
+// Advertiser is the node's DNS-SD advertiser — the records the site
+// answers queries with.
+func (d *Device) Advertiser() mdns.Advertiser {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.adv
+}
+
+// Endpoints are the endpoints the node serves: the root, the Aggregator
+// and the bridged ones.
+func (d *Device) Endpoints() []*endpoint.Endpoint {
+	if t := d.Bridge().Topology(); t != nil {
+		return t.Endpoints
+	}
+	return nil
+}
+
+// EndpointOf is the number of the bridged endpoint whose StableKey renders
+// as key; false when the node serves none.
+func (d *Device) EndpointOf(key string) (uint16, bool) {
+	t := d.Bridge().Topology()
+	if t == nil {
+		return 0, false
+	}
+	for _, ep := range t.Bridged() {
+		if ep.SourceKey != nil && ep.SourceKey.String() == key {
+			return ep.ID, true
+		}
+	}
+	return 0, false
+}
+
+// Act runs fn with the running node for local access to its servers —
+// the local access matter.js's MockServerNode gives a test
+// (mock-server-node.ts): an attribute fn sets on a server is reported to
+// subscribers as a host's change is. Act does not
+// overlap Start, Stop or Restart, and returns fn's error.
+func (d *Device) Act(fn func(n *node.Node) error) error {
+	d.actMu.Lock()
+	defer d.actMu.Unlock()
+	n := d.Node()
+	if n == nil {
+		return errors.New("fabrictest: the device never started")
+	}
+	return fn(n)
+}
+
+// advertised is what the site's DNS-SD answers for the device: its
+// advertiser, its IP and its host name.
+func (d *Device) advertised() (mdns.Advertiser, net.IP, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.running || d.addr == nil {
+		return nil, nil, ""
+	}
+	return d.adv, d.addr.IP, hostName(d.index)
+}
+
+// siteResolver is every device's operational resolver: a controller of the
+// site by its fabric and node id. A device reaches a controller through it
+// when it re-establishes a subscription (bridge.OperationalResolver).
+type siteResolver struct{ s *Site }
+
+func (r siteResolver) ResolveOperational(ctx context.Context, compressedFabricID [8]byte, nodeID uint64) ([]*net.UDPAddr, error) {
+	for _, c := range r.s.Controllers() {
+		if c.answers(compressedFabricID, nodeID) {
+			return []*net.UDPAddr{c.Addr()}, nil
+		}
+	}
+	// A device of the site, as its operational record names it: a node's
+	// initiator (an OTA requestor reaching its provider) resolves another
+	// node of its fabric.
+	for _, d := range r.s.Devices() {
+		if d.answers(ctx, compressedFabricID, nodeID) {
+			return []*net.UDPAddr{d.Addr()}, nil
+		}
+	}
+	return nil, fmt.Errorf("fabrictest: no node %016X-%016X on the site", compressedFabricID, nodeID)
+}
+
+// answers reports whether the running device is node nodeID of the fabric
+// with compressedFabricID.
+func (d *Device) answers(ctx context.Context, compressedFabricID [8]byte, nodeID uint64) bool {
+	d.mu.Lock()
+	n, running := d.n, d.running
+	d.mu.Unlock()
+	if !running || n == nil {
+		return false
+	}
+	fabrics, err := n.FabricInfos(ctx)
+	if err != nil {
+		return false
+	}
+	for _, f := range fabrics {
+		if f.CompressedFabricID == compressedFabricID && f.NodeID == nodeID {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 SukramJ.
+
+package core
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/SukramJ/go-fabric/bootid"
+	"github.com/SukramJ/go-fabric/cluster"
+	"github.com/SukramJ/go-fabric/cluster/spec"
+	bidef "github.com/SukramJ/go-fabric/cluster/spec/basicinformation"
+	"github.com/SukramJ/go-fabric/contract"
+	"github.com/SukramJ/go-fabric/im"
+	"github.com/SukramJ/go-fabric/tlv"
+)
+
+// BasicInformation implements the Matter BasicInformation cluster
+// (0x0028) per Matter Core Specification 1.6.1 §11.1. Mandatory on
+// the Root endpoint (0). Identifies the bridge to commissioners:
+// vendor / product / hardware / firmware metadata, plus user-writable
+// NodeLabel and Location.
+//
+// Two new mandatory attributes since the Matter 1.3 baseline:
+//
+//   - SpecificationVersion (1.0+ but value bumped per spec release) —
+//     advertised as 0x01060100 (Matter 1.6.1.0, [cluster.SpecificationVersion]).
+//   - ConfigurationVersion (1.5 mandatory) — opaque uint32 the
+//     manufacturer increments when the meta-state of the device
+//     changes meaningfully (e.g. firmware update changes endpoint
+//     topology).
+type BasicInformation struct {
+	// mu guards the fields that change after construction: nodeLabel,
+	// location, softwareVersion, softwareString, onPersistentWrite, endpoint
+	// and emitter. ReadAttribute reads the fixed fields under it as well.
+	mu sync.RWMutex
+
+	// log is the cluster's logger ([Config.Logger]; slog.Default() when nil).
+	log *slog.Logger
+
+	// def is the generated definition bound to the optional attributes
+	// this instance serves (see instanceOptions).
+	def *spec.Instance
+
+	dataModelRevision uint16
+	vendorName        string
+	vendorID          uint16
+	productName       string
+	productID         uint16
+	productLabel      string
+	productURL        string
+	productAppearance ProductAppearanceStruct
+	hardwareVersion   uint16
+	hardwareString    string
+	softwareVersion   uint32
+	softwareString    string
+	manufacturingDate string
+	partNumber        string
+	serialNumber      string
+
+	// Mutable.
+	nodeLabel string
+	location  string
+	// identityLabel is the NodeLabel the cluster was constructed with.
+	// It feeds [BasicInformation.uniqueID] instead of the live
+	// nodeLabel: UniqueID carries quality F (fixed for the lifetime of
+	// the device, Matter §11.1.5.13), and SerialNumber falls back to a
+	// UniqueID slice — deriving either from a value a controller can
+	// write means renaming the bridge in Apple or Google Home silently
+	// changes the node's identity under the controller's cache.
+	identityLabel string
+	// pinnedUniqueID holds a UniqueID the caller persisted on an earlier
+	// boot ([Config.UniqueID]). Empty means the value is derived from the
+	// construction-time identity. A pinned value is what makes the
+	// attribute survive a config edit to the label: the derivation is
+	// stable only for as long as its inputs are.
+	pinnedUniqueID string
+	// onPersistentWrite, when non-nil, fires after every successful
+	// Matter write to a non-volatile attribute (NodeLabel / Location)
+	// so the daemon can persist the value across restarts. See
+	// [BasicInformation.SetOnPersistentWrite].
+	onPersistentWrite func(nodeLabel, location string)
+
+	// Capability metadata.
+	capabilityMinima     CapabilityMinimaStruct
+	configurationVersion uint32
+	maxPathsPerInvoke    uint16
+
+	// Event emitter + endpoint; wired by the bridge topology assembler
+	// via [SetMatterEventEmitter] + [SetEndpoint] so [EmitStartUp],
+	// [EmitShutDown], and [EmitLeave] can fire their respective events.
+	endpoint uint16
+	emitter  contract.EventEmitter
+
+	// dataVersion tracks the per-cluster monotonic counter (Matter
+	// §10.6.5). Bumped on every successful NodeLabel / Location /
+	// LocalConfigDisabled write so subscribers see the change. Without
+	// the bump, controllers that cache via DataVersionFilter never
+	// re-read post-write.
+	dataVersion cluster.DataVersionTracker
+}
+
+// ProductAppearanceStruct mirrors Matter §11.1.5.20 (added in 1.4 as
+// mandatory). Finish + PrimaryColor describe the physical look of
+// the bridge for commissioner UIs.
+//
+// PrimaryColor uses Quality "X" (nullable). The zero value (0) encodes
+// the "Black" enum variant. PrimaryColorAbsent (0xFF) is the sentinel
+// that the wire encoder translates to a TLV-Null element; all other
+// values encode as uint8. Valid enum range per spec is 0–19.
+type ProductAppearanceStruct struct {
+	Finish       uint8 // ProductFinishEnum: 0=Other, 1=Matte, 2=Satin, 3=Polished, 4=Rugged, 5=Fabric
+	PrimaryColor uint8 // ColorEnum 0–19 or PrimaryColorAbsent (0xFF) for null
+}
+
+// PrimaryColorAbsent is the sentinel that signals the PrimaryColor field
+// should be encoded as TLV-Null (Quality "X" per Matter §11.1.5.20.2).
+// Values 0–19 are valid color enum entries.
+const PrimaryColorAbsent uint8 = 0xFF
+
+// CapabilityMinimaStruct mirrors Matter §11.1.5.18.
+//
+// The four fields after SubscriptionsPerFabric carry conformance
+// "Rev >= v6" (basic-information.element.ts:173-184), so at the revision
+// this module advertises (6) they are mandatory; zero takes matter.js's
+// default of 20 (BasicInformationServer.ts:27-30, initialize).
+type CapabilityMinimaStruct struct {
+	CaseSessionsPerFabric            uint16
+	SubscriptionsPerFabric           uint16
+	SimultaneousInvocationsSupported uint16
+	SimultaneousWritesSupported      uint16
+	ReadPathsSupported               uint16
+	SubscribePathsSupported          uint16
+}
+
+// Cluster ID, revision, attribute and event ids: the generated
+// definition's (cluster/spec/basicinformation, ADR 0013, from matter.js
+// basic-information.element.ts). The attribute and event lists, the event
+// priorities, the write privileges and the statuses of a refused write
+// come from it as well; the node's identity and its persistence hooks are
+// this server's.
+const (
+	basicInfoClusterID       = bidef.ClusterID
+	basicInfoClusterRevision = bidef.Revision
+
+	basicInfoAttrDataModelRevision    = bidef.AttrDataModelRevision
+	basicInfoAttrVendorName           = bidef.AttrVendorName
+	basicInfoAttrVendorID             = bidef.AttrVendorId
+	basicInfoAttrProductName          = bidef.AttrProductName
+	basicInfoAttrProductID            = bidef.AttrProductId
+	basicInfoAttrNodeLabel            = bidef.AttrNodeLabel
+	basicInfoAttrLocation             = bidef.AttrLocation
+	basicInfoAttrHardwareVersion      = bidef.AttrHardwareVersion
+	basicInfoAttrHardwareVersionStr   = bidef.AttrHardwareVersionString
+	basicInfoAttrSoftwareVersion      = bidef.AttrSoftwareVersion
+	basicInfoAttrSoftwareVersionStr   = bidef.AttrSoftwareVersionString
+	basicInfoAttrManufacturingDate    = bidef.AttrManufacturingDate
+	basicInfoAttrPartNumber           = bidef.AttrPartNumber
+	basicInfoAttrProductURL           = bidef.AttrProductUrl
+	basicInfoAttrProductLabel         = bidef.AttrProductLabel
+	basicInfoAttrSerialNumber         = bidef.AttrSerialNumber
+	basicInfoAttrLocalConfigDisabled  = bidef.AttrLocalConfigDisabled
+	basicInfoAttrReachable            = bidef.AttrReachable
+	basicInfoAttrUniqueID             = bidef.AttrUniqueId
+	basicInfoAttrCapabilityMinima     = bidef.AttrCapabilityMinima
+	basicInfoAttrProductAppearance    = bidef.AttrProductAppearance
+	basicInfoAttrSpecificationVersion = bidef.AttrSpecificationVersion
+	basicInfoAttrMaxPathsPerInvoke    = bidef.AttrMaxPathsPerInvoke
+	basicInfoAttrConfigurationVersion = bidef.AttrConfigurationVersion // Matter 1.5
+)
+
+// Events, the definition's.
+const (
+	basicInfoEventStartUp          = bidef.EventStartUp
+	basicInfoEventShutDown         = bidef.EventShutDown
+	basicInfoEventLeave            = bidef.EventLeave
+	basicInfoEventReachableChanged = bidef.EventReachableChanged
+)
+
+// errBasicInfoUnknown is returned when a write hits an unwritable or
+// unknown attribute.
+var errBasicInfoUnknown = spec.Errorf(im.StatusUnsupportedWrite, "core: BasicInformation unknown / read-only attribute")
+
+// Config carries the bridge's static identity. The fields map 1:1 to
+// the Matter BasicInformation attributes; non-empty values pass
+// through to the cluster as-is.
+type Config struct {
+	DataModelRevision  uint16 // Matter §11.1.5.1 — 0 selects 21, the 1.6.x value (matter.js HEAD Specification.ts DATA_MODEL_REVISION)
+	VendorName         string
+	VendorID           uint16
+	ProductName        string
+	ProductID          uint16
+	ProductLabel       string
+	ProductURL         string
+	ProductAppearance  ProductAppearanceStruct
+	HardwareVersion    uint16
+	HardwareVersionStr string
+	SoftwareVersion    uint32
+	SoftwareVersionStr string
+	ManufacturingDate  string // ISO 8601 YYYYMMDD
+	PartNumber         string
+	SerialNumber       string
+	NodeLabel          string // user-writable; supplied default
+	Location           string // user-writable; "XX" for unset per spec
+	// UniqueID pins the UniqueID attribute (Matter §11.1.5.13) to a
+	// previously persisted value. Empty means "derive one"
+	// ([DeriveUniqueID]); a caller that persists the derived value on
+	// first boot and passes it back on every later boot gives the
+	// attribute the quality-F lifetime the spec asks for, independent of
+	// any later config edit. Mirrors matter.js
+	// packages/node/src/behaviors/basic-information/BasicInformationServer.ts
+	// (`uniqueId` carries quality "FN": created once, then restored from
+	// persisted state).
+	UniqueID             string
+	CapabilityMinima     CapabilityMinimaStruct
+	ConfigurationVersion uint32
+	MaxPathsPerInvoke    uint16
+	// Logger receives the cluster's diagnostics; nil is slog.Default().
+	Logger *slog.Logger
+}
+
+// NewBasicInformation constructs the cluster from cfg. Returns an
+// error when mandatory fields (VendorID, ProductID, NodeLabel) are
+// missing or zero-valued.
+func NewBasicInformation(cfg Config) (*BasicInformation, error) {
+	// VendorID must be a valid device identity: non-zero and within the
+	// CSA-assignable range. Mirrors matter.js
+	// packages/node/src/behaviors/basic-information/basic-information-validators.ts:32
+	// (`vendorId === 0 || vendorId > 0xfff4` → ImplementationError); 0xFFF5-0xFFFF
+	// are reserved test/anchor IDs that are not valid product identities.
+	if cfg.VendorID == 0 || cfg.VendorID > 0xFFF4 {
+		return nil, fmt.Errorf("core: BasicInformation Config.VendorID 0x%04X is not a valid device identity; it must be in 0x0001-0xFFF4", cfg.VendorID)
+	}
+	if cfg.ProductID == 0 {
+		return nil, errors.New("core: BasicInformation Config.ProductID must be non-zero")
+	}
+	if cfg.NodeLabel == "" {
+		return nil, errors.New("core: BasicInformation Config.NodeLabel must be non-empty")
+	}
+	// A pinned UniqueID goes on the wire verbatim, so it has to satisfy
+	// the attribute's own constraint: Matter §11.1.5.13 caps UniqueID at
+	// 32 UTF-8 bytes. (UniqueID == SerialNumber is a separate, softer
+	// concern — matter.js only warns about it in
+	// packages/node/src/behaviors/basic-information/basic-information-validators.ts:42-44,
+	// and so does validateBasicInfoAttributes below.)
+	if len(cfg.UniqueID) > 32 {
+		return nil, fmt.Errorf("core: BasicInformation Config.UniqueID exceeds 32 utf-8 bytes (got %d)", len(cfg.UniqueID))
+	}
+	loc := cfg.Location
+	if loc == "" {
+		loc = "XX"
+	}
+	dmr := cfg.DataModelRevision
+	if dmr == 0 {
+		// matter.js HEAD `packages/model/src/common/Specification.ts`:
+		// `DATA_MODEL_REVISION = 21` (Matter 1.6.x), applied as the
+		// default by BasicInformationServer.ts:initialize
+		// (`setDefault("dataModelRevision", …)`). It must move in
+		// lock-step with SpecificationVersion: a pre-publication Apple
+		// Home build flagged a mismatch as `BasicInformation.
+		// DataModelRevision != SpecificationVersion's implied
+		// DataModelRevision` in some HAP-service mapper paths.
+		dmr = 21
+	}
+	maxPaths := cfg.MaxPathsPerInvoke
+	if maxPaths == 0 {
+		// matter.js HEAD `packages/types/src/protocol/definitions/
+		// interaction.ts:13` `DEFAULT_MAX_PATHS_PER_INVOKE = 10`.
+		// Apple Home and chip-tool never batch invokes in practice, so
+		// the previous default of 1 had no live symptom; matter.js
+		// parity makes the bridge robust against a future commissioner
+		// that DOES batch (Matter Spec §11.1.5.20 allows 1..65535).
+		// im.DefaultMaxPathsPerInvoke is the single source of truth so
+		// this advertisement and im.ValidateInvokeBatch's enforcement
+		// ceiling cannot drift apart.
+		maxPaths = im.DefaultMaxPathsPerInvoke
+	}
+	// ConfigurationVersion is mandatory from cluster revision 6
+	// (basic-information.element.ts:104, conformance "Rev >= v6"); zero
+	// serves 1, matter.js's default (BasicInformationServer.ts:75
+	// setDefault("configurationVersion", 1)). A host that raised it
+	// (IncreaseConfigurationVersion) hands the persisted value back here.
+	cfgVer := max(cfg.ConfigurationVersion, 1)
+	// matter.js basic-information.element.ts: HardwareVersionString +
+	// SoftwareVersionString carry `constraint: "1 to 64"` — empty
+	// strings violate the spec's lower bound. Apple Home's HAP service
+	// mapper enforces the constraint silently and aborts pair after
+	// Subscribe-Initial. Fall back to printable defaults derived from
+	// the numeric versions so the wire output always honours `min 1`.
+	hwStr := cfg.HardwareVersionStr
+	if hwStr == "" {
+		hwStr = fmt.Sprintf("%d.0", cfg.HardwareVersion)
+		if cfg.HardwareVersion == 0 {
+			hwStr = "1.0"
+		}
+	}
+	// SoftwareVersion (0x0009) and SoftwareVersionString (0x000A) must
+	// describe the same release. matter.js holds that invariant by
+	// deriving the string from the numeric value —
+	// BasicInformationServer.ts:71
+	// `setDefault("softwareVersionString", state.softwareVersion.toString())`
+	// — so the pair can never diverge. This bridge's authoritative
+	// version is the human-readable build string, so when the caller
+	// supplies only the string the derivation runs in the opposite
+	// direction via [SoftwareVersionFromString]. A divergent pair (a
+	// hard-coded numeric 1 next to string "0.32.1") crashes at least one
+	// ecosystem hub (Aqara) during bridge synchronisation.
+	swVersion := cfg.SoftwareVersion
+	swStr := cfg.SoftwareVersionStr
+	if swVersion == 0 && swStr != "" {
+		swVersion = SoftwareVersionFromString(swStr)
+	}
+	if swStr == "" {
+		// Mirrors matter.js BasicInformationServer.ts:71 — the string
+		// default is the decimal rendering of the numeric value. Even 0
+		// renders as one byte, so the SoftwareVersionString constraint
+		// "1 to 64" (basic-information.element.ts) always holds.
+		swStr = strconv.FormatUint(uint64(swVersion), 10)
+	}
+	bi := &BasicInformation{
+		log:                  cmp.Or(cfg.Logger, slog.Default()),
+		dataModelRevision:    dmr,
+		vendorName:           cfg.VendorName,
+		vendorID:             cfg.VendorID,
+		productName:          cfg.ProductName,
+		productID:            cfg.ProductID,
+		productLabel:         cfg.ProductLabel,
+		productURL:           cfg.ProductURL,
+		productAppearance:    cfg.ProductAppearance,
+		hardwareVersion:      cfg.HardwareVersion,
+		hardwareString:       hwStr,
+		softwareVersion:      swVersion,
+		softwareString:       swStr,
+		manufacturingDate:    cfg.ManufacturingDate,
+		partNumber:           cfg.PartNumber,
+		serialNumber:         cfg.SerialNumber,
+		nodeLabel:            cfg.NodeLabel,
+		identityLabel:        cfg.NodeLabel,
+		pinnedUniqueID:       cfg.UniqueID,
+		location:             loc,
+		capabilityMinima:     defaultCapabilityMinima(cfg.CapabilityMinima),
+		configurationVersion: cfgVer,
+		maxPathsPerInvoke:    maxPaths,
+	}
+	validateBasicInfoAttributes(cfg, bi.log)
+	bi.def = mustInstance(bidef.Definition, bi.instanceOptions())
+	return bi, nil
+}
+
+// instanceOptions declares the optional elements this instance serves:
+// the revision-gated attributes, Reachable (Apple's HMAccessory.Reachable signal depends on it),
+// SerialNumber (served with a UniqueID-derived fallback), the four
+// optional strings and ProductAppearance when the host set them, and the
+// ShutDown, Leave and ReachableChanged events the server emits.
+// LocalConfigDisabled is not listed — matter.js's bridge sample does not
+// emit it — though a write to it is accepted.
+func (b *BasicInformation) instanceOptions() spec.Options {
+	opts := spec.Options{
+		// UniqueID ("Rev >= v4, O"), SpecificationVersion and
+		// MaxPathsPerInvoke ("Rev >= v3") and ConfigurationVersion
+		// ("Rev >= v6") are mandatory at the revision served, which
+		// cluster/spec resolves; they are declared as well, to keep the
+		// list explicit.
+		Attributes: []uint32{
+			basicInfoAttrReachable, basicInfoAttrSerialNumber, basicInfoAttrUniqueID,
+			basicInfoAttrSpecificationVersion, basicInfoAttrMaxPathsPerInvoke, basicInfoAttrConfigurationVersion,
+		},
+		Events: []uint32{basicInfoEventShutDown, basicInfoEventLeave, basicInfoEventReachableChanged},
+	}
+	for _, o := range []struct {
+		set  bool
+		attr uint32
+	}{
+		{b.manufacturingDate != "", basicInfoAttrManufacturingDate},
+		{b.partNumber != "", basicInfoAttrPartNumber},
+		{b.productURL != "", basicInfoAttrProductURL},
+		{b.productLabel != "", basicInfoAttrProductLabel},
+		{b.productAppearance != (ProductAppearanceStruct{}), basicInfoAttrProductAppearance},
+	} {
+		if o.set {
+			opts.Attributes = append(opts.Attributes, o.attr)
+		}
+	}
+	return opts
+}
+
+// inst returns the bound definition; an instance not built by
+// NewBasicInformation binds it on first use.
+func (b *BasicInformation) inst() *spec.Instance {
+	if b.def == nil {
+		return mustInstance(bidef.Definition, b.instanceOptions())
+	}
+	return b.def
+}
+
+// SoftwareVersionFromString derives the numeric SoftwareVersion
+// attribute (Matter §11.1.5.10, uint32) from a human-readable
+// semver-style version string so both version attributes advertise the
+// same release.
+//
+// matter.js has no string-to-numeric path — its default flow derives
+// the string FROM the numeric value (matter.js packages/node/src/
+// behaviors/basic-information/BasicInformationServer.ts:71
+// `setDefault("softwareVersionString", state.softwareVersion.toString())`)
+// so the pair can never diverge. This bridge's authoritative version is
+// the build string, so the same "one release, two renderings" invariant
+// is held by deriving in the opposite direction with a stable,
+// monotonic encoding:
+//
+//	numeric = major*1_000_000 + minor*1_000 + patch
+//
+// with each component clamped to 999 ("0.32.1" → 32_001, "1.2.3" →
+// 1_002_003). Semver pre-release / build-metadata suffixes are dropped
+// before parsing ("0.32.0-rc.1" → 32_000): a uint32 cannot express
+// pre-release ordering and controllers only compare the numeric for
+// update detection. A leading "v"/"V" is tolerated. Strings without a
+// leading numeric major component ("dev", "") map deterministically to
+// 1, and the result is floored at 1: SoftwareVersion is mandatory on
+// the Root endpoint, and 0 is matter.js's development default
+// (BasicInformationServer.ts:59) that its initializer warns about — a
+// production bridge never advertises it.
+func SoftwareVersionFromString(version string) uint32 {
+	v := strings.TrimSpace(version)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	// Drop semver pre-release ("-rc.1") and build metadata ("+g4ad313").
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	var parts [3]uint32
+	majorParsed := false
+	for i, p := range strings.SplitN(v, ".", 4) {
+		if i > 2 {
+			break
+		}
+		n, err := strconv.ParseUint(p, 10, 32)
+		if err != nil {
+			// Stop at the first non-numeric component; what parsed so
+			// far keeps the derivation deterministic ("0.32.x" → 32_000).
+			break
+		}
+		if n > 999 {
+			n = 999
+		}
+		parts[i] = uint32(n)
+		majorParsed = true
+	}
+	if !majorParsed {
+		return 1
+	}
+	n := parts[0]*1_000_000 + parts[1]*1_000 + parts[2]
+	if n == 0 {
+		return 1
+	}
+	return n
+}
+
+// validateBasicInfoAttributes emits slog debug diagnostics for suspicious
+// configurations caught at construction time. All checks are defensive and
+// advisory — none block construction, and each has a printable fallback, so
+// they log at debug rather than warn to avoid operational noise.
+func validateBasicInfoAttributes(cfg Config, log *slog.Logger) {
+	if cfg.UniqueID != "" && cfg.UniqueID == cfg.SerialNumber {
+		log.Debug("matter.basic_information.validate",
+			slog.String("field", "UniqueID/SerialNumber"),
+			slog.String("reason", "pinned UniqueID equals SerialNumber — controller caches key on the pair, so they should differ"))
+	}
+	if cfg.SerialNumber != "" && cfg.SerialNumber == fmt.Sprintf("%04X-%04X", cfg.VendorID, cfg.ProductID) {
+		log.Debug("matter.basic_information.validate",
+			slog.String("field", "UniqueID/SerialNumber"),
+			slog.String("reason", "UniqueID and SerialNumber are identical — they should differ for controller caches"))
+	}
+	if strings.TrimSpace(cfg.VendorName) == "" {
+		log.Debug("matter.basic_information.validate",
+			slog.String("field", "VendorName"),
+			slog.String("reason", "VendorName is empty — controllers may display an unknown vendor"))
+	}
+	if strings.TrimSpace(cfg.ProductName) == "" {
+		log.Debug("matter.basic_information.validate",
+			slog.String("field", "ProductName"),
+			slog.String("reason", "ProductName is empty — controllers may display an unknown product"))
+	}
+	if cfg.HardwareVersionStr == "" {
+		log.Debug("matter.basic_information.validate",
+			slog.String("field", "HardwareVersionStr"),
+			slog.String("reason", "HardwareVersionStr is empty — a fallback will be generated but callers should supply a real version string"))
+	}
+}
+
+// defaultCapabilityMinima floors both fields at the Matter §11.1.5.18
+// minimum of 3 (constraint "3 to 10000"). Mirrors matter.js
+// packages/model/src/standard/elements/basic-information.element.ts:165-169
+// (`CapabilityMinima.CaseSessionsPerFabric default 3`,
+//
+//	`CapabilityMinima.SubscriptionsPerFabric default 3`) and the
+//
+// `setDefault` floor used by BasicInformationServer.ts. Without this
+// floor, the zero value `{0, 0}` reaches the wire and controllers
+// that interpret 0 strictly (e.g. Apple Home) refuse to establish any
+// subscription against the bridge even after a clean CASE handshake.
+func defaultCapabilityMinima(in CapabilityMinimaStruct) CapabilityMinimaStruct {
+	out := in
+	if out.CaseSessionsPerFabric < 3 {
+		out.CaseSessionsPerFabric = 3
+	}
+	if out.SubscriptionsPerFabric < 3 {
+		out.SubscriptionsPerFabric = 3
+	}
+	// matter.js BasicInformationServer.ts:27-30 / :78-87: each of the
+	// rev-6 minima defaults to 20 when the node sets none. Found missing
+	// by the CHIP Python harness (TC-IDM-2.3 reads ReadPathsSupported).
+	for _, f := range []*uint16{
+		&out.SimultaneousInvocationsSupported, &out.SimultaneousWritesSupported,
+		&out.ReadPathsSupported, &out.SubscribePathsSupported,
+	} {
+		if *f == 0 {
+			*f = capabilityMinimaRev6Default
+		}
+	}
+	return out
+}
+
+// EncodeTLV implements spec.Encodable with the generated codec of
+// basic-information.element.ts; a zero rev-6 field is left out, as the
+// bridge's encoder did.
+func (c CapabilityMinimaStruct) EncodeTLV(enc *tlv.Encoder, tag tlv.Tag) {
+	opt := func(v uint16) *uint16 {
+		if v == 0 {
+			return nil
+		}
+		return &v
+	}
+	bidef.CapabilityMinimaStruct{
+		CaseSessionsPerFabric:            c.CaseSessionsPerFabric,
+		SubscriptionsPerFabric:           c.SubscriptionsPerFabric,
+		SimultaneousInvocationsSupported: opt(c.SimultaneousInvocationsSupported),
+		SimultaneousWritesSupported:      opt(c.SimultaneousWritesSupported),
+		ReadPathsSupported:               opt(c.ReadPathsSupported),
+		SubscribePathsSupported:          opt(c.SubscribePathsSupported),
+	}.EncodeTLV(enc, tag)
+}
+
+// EncodeTLV implements spec.Encodable with the generated codec of
+// basic-information.element.ts: [PrimaryColorAbsent] encodes as null
+// (quality X).
+func (p ProductAppearanceStruct) EncodeTLV(enc *tlv.Encoder, tag tlv.Tag) {
+	color := spec.ValueOf(bidef.ColorEnum(p.PrimaryColor))
+	if p.PrimaryColor == PrimaryColorAbsent {
+		color = spec.NullOf[bidef.ColorEnum]()
+	}
+	bidef.ProductAppearanceStruct{Finish: bidef.ProductFinishEnum(p.Finish), PrimaryColor: color}.EncodeTLV(enc, tag)
+}
+
+// capabilityMinimaRev6Default is matter.js's default for the four rev-6
+// CapabilityMinima fields (DEFAULT_SIMULTANEOUS_INVOCATIONS_SUPPORTED …
+// DEFAULT_SUBSCRIBE_PATHS_SUPPORTED, all 20).
+const capabilityMinimaRev6Default uint16 = 20
+
+// StartUpEvent is the payload of StartUp (0x00, critical): the
+// generated payload of basic-information.element.ts, SoftwareVersion at
+// tag 0.
+type StartUpEvent = bidef.StartUpEvent
+
+// ShutDownEvent is the payload of ShutDown (0x01, critical): an empty
+// structure, which keeps the EventDataIB.Data slot well-formed for
+// chip-tool's StructDecodeIterator.
+type ShutDownEvent = bidef.ShutDownEvent
+
+// LeaveEvent is the payload of Leave (0x02, info): FabricIndex at tag 0.
+type LeaveEvent = bidef.LeaveEvent
+
+// Compile-time assertions.
+var (
+	_ contract.ClusterServer                  = (*BasicInformation)(nil)
+	_ contract.ClusterEventLister             = (*BasicInformation)(nil)
+	_ contract.EventReceiver                  = (*BasicInformation)(nil)
+	_ contract.ClusterDataVersion             = (*BasicInformation)(nil)
+	_ contract.ClusterAttributeWritePrivilege = (*BasicInformation)(nil)
+)
+
+// MatterClusterID implements [contract.ClusterServer].
+func (b *BasicInformation) MatterClusterID() uint32 { return basicInfoClusterID }
+
+// MinWritePrivilege implements [contract.ClusterAttributeWritePrivilege]:
+// the definition's — NodeLabel and LocalConfigDisabled "RW VM" (Manage),
+// Location "RW VA" (Administer).
+func (b *BasicInformation) MinWritePrivilege(attrID uint32) uint8 {
+	return b.inst().MinWritePrivilege(attrID)
+}
+
+// MatterRead implements [contract.ClusterServer].
+func (b *BasicInformation) MatterRead(attrID uint32) (any, bool) { //nolint:gocyclo,funlen // wire/dispatch table over many attribute/opcode cases
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	switch attrID {
+	case basicInfoAttrDataModelRevision:
+		return b.dataModelRevision, true
+	case basicInfoAttrVendorName:
+		// matter.js basic-information.element.ts: VendorName constraint "max 32".
+		return tlv.BoundedString{Value: b.vendorName, MaxBytes: 32}, true
+	case basicInfoAttrVendorID:
+		return b.vendorID, true
+	case basicInfoAttrProductName:
+		// matter.js basic-information.element.ts: ProductName constraint "max 32".
+		return tlv.BoundedString{Value: b.productName, MaxBytes: 32}, true
+	case basicInfoAttrProductID:
+		return b.productID, true
+	case basicInfoAttrNodeLabel:
+		// matter.js basic-information.element.ts: NodeLabel constraint "max 32".
+		return tlv.BoundedString{Value: b.nodeLabel, MaxBytes: 32}, true
+	case basicInfoAttrLocation:
+		// matter.js basic-information.element.ts: Location constraint "2".
+		return tlv.BoundedString{Value: b.location, MaxBytes: 2}, true
+	case basicInfoAttrHardwareVersion:
+		return b.hardwareVersion, true
+	case basicInfoAttrHardwareVersionStr:
+		// matter.js basic-information.element.ts: HardwareVersionString constraint "1 to 64".
+		return tlv.BoundedString{Value: b.hardwareString, MaxBytes: 64}, true
+	case basicInfoAttrSoftwareVersion:
+		return b.softwareVersion, true
+	case basicInfoAttrSoftwareVersionStr:
+		// matter.js basic-information.element.ts: SoftwareVersionString constraint "1 to 64".
+		return tlv.BoundedString{Value: b.softwareString, MaxBytes: 64}, true
+	// Optional attributes — return UnsupportedAttribute when unset so
+	// matter.js / Apple Home don't see a constraint-violating empty
+	// string (ManufacturingDate has min=8, PartNumber/ProductURL/
+	// ProductLabel/SerialNumber are conformance="O" but their max-N
+	// constraint is enforced by the HAP service mapper even when the
+	// value is "").
+	case basicInfoAttrManufacturingDate:
+		if b.manufacturingDate == "" {
+			return nil, false
+		}
+		return b.manufacturingDate, true
+	case basicInfoAttrPartNumber:
+		if b.partNumber == "" {
+			return nil, false
+		}
+		return b.partNumber, true
+	case basicInfoAttrProductURL:
+		if b.productURL == "" {
+			return nil, false
+		}
+		return b.productURL, true
+	case basicInfoAttrProductLabel:
+		if b.productLabel == "" {
+			return nil, false
+		}
+		return b.productLabel, true
+	case basicInfoAttrSerialNumber:
+		// When no Config.SerialNumber was provided, derive a deterministic
+		// fallback from UniqueID so Apple Home's HAP-mapper cache for
+		// EP0:0x28:0x000F (BasicInformation.SerialNumber) is pre-populated
+		// by the initial Subscribe. Without the fallback MTRDevice logs
+		// `could not find cached attribute values` and the post-Subscribe
+		// HAP service-build retries pointlessly. Mirrors
+		// BridgedDeviceBasicInformation's same fallback pattern at
+		// NewBridgedDeviceBasicInformation:170-173 and chip bridge-app's
+		// `DeviceLayerBasicInformationPolicy.h:75-77` SerialNumber
+		// non-empty contract.
+		if b.serialNumber == "" {
+			return basicInfoSerialFromUniqueID(b.uniqueID()), true
+		}
+		return b.serialNumber, true
+	// LocalConfigDisabled (0x10) and ConfigurationVersion (0x18) are
+	// OPTIONAL on the *root* BasicInformation cluster and matter.js's
+	// bridge sample does NOT emit them on Root. Reachable (0x11) IS
+	// emitted as `true` — verified empirically (Run 15 vs Run 16):
+	// omitting Reachable on Root flips Apple's HMAccessory
+	// back to Reachable=NO + Controllable=NO. Apple consults the Root
+	// Reachable attribute even when bridged endpoints also carry the
+	// attribute on BridgedDeviceBasicInformation.
+	case basicInfoAttrLocalConfigDisabled:
+		return nil, false
+	case basicInfoAttrReachable:
+		return true, true
+	case basicInfoAttrUniqueID:
+		return b.uniqueID(), true
+	case basicInfoAttrCapabilityMinima:
+		return b.capabilityMinima, true
+	case basicInfoAttrProductAppearance:
+		if b.productAppearance == (ProductAppearanceStruct{}) {
+			return nil, false
+		}
+		return b.productAppearance, true
+	case basicInfoAttrSpecificationVersion:
+		return cluster.SpecificationVersion, true
+	case basicInfoAttrMaxPathsPerInvoke:
+		return b.maxPathsPerInvoke, true
+	case basicInfoAttrConfigurationVersion:
+		return b.configurationVersion, true
+	case cluster.AttrGlobalFeatureMap, cluster.AttrGlobalClusterRevision:
+		return b.inst().ReadGlobal(attrID)
+	}
+	return nil, false
+}
+
+// basicInfoSerialFromUniqueID slices the UniqueID-derived hex down to
+// the spec's 32-byte SerialNumber ceiling (Matter §11.1.5.20
+// "max 32") so the wire value satisfies both the constraint and
+// Apple's HAP-mapper precondition. 16 hex chars (= 16 bytes) is the
+// natural width of UniqueID's SHA-256 prefix; longer would not
+// improve uniqueness given the same input set.
+func basicInfoSerialFromUniqueID(uid string) string {
+	if len(uid) <= 16 {
+		return uid
+	}
+	return uid[:16]
+}
+
+// DeriveUniqueID computes the deterministic 32-character hex UniqueID
+// for a bridge identity: VendorID + ProductID + label + SerialNumber,
+// mixed with the per-boot salt (see package bootid, all-zero unless
+// rotation is enabled).
+//
+// Mirrors matter.js `BasicInformationServer.createUniqueId()` (32-char
+// random a–zA–Z0–9 persisted with Quality "FN") in length and shape, but
+// derives instead of randomising so a caller without a persistence layer
+// still gets the same value on every boot. The previous
+// `"%04X-%04X" % (vendorID, productID)` form (≤ 9 chars, identical across
+// every go-fabric instance running the same test VendorID+ProductID)
+// looked like a class identifier to Apple's HAP-Service mapper —
+// MTRDevice rejects the topology silently and the bridge surfaces as
+// "added but not supported". The hex output also satisfies the Matter
+// Core Spec §11.1.5.13 32-byte UTF-8 ceiling.
+//
+// Exported so a caller that migrates to a persisted UniqueID
+// ([Config.UniqueID]) can seed the store with the value the same
+// identity produced before, instead of letting the attribute change
+// underneath a controller that has already cached it.
+func DeriveUniqueID(vendorID, productID uint16, label, serialNumber string) string {
+	salt := bootid.Salt()
+	h := sha256.Sum256(fmt.Appendf(nil, "%s|%04X|%04X|%s|%s",
+		hex.EncodeToString(salt[:]), vendorID, productID, label, serialNumber))
+	return hex.EncodeToString(h[:16])
+}
+
+// uniqueID returns the pinned [Config.UniqueID] when the caller supplied
+// one and otherwise derives it via [DeriveUniqueID] from the identity
+// fixed at construction — in particular the configured label, never the
+// live [BasicInformation.nodeLabel] a controller can write, because
+// UniqueID carries quality F (fixed for the lifetime of the device,
+// Matter §11.1.5.13) and SerialNumber falls back to a UniqueID slice.
+func (b *BasicInformation) uniqueID() string {
+	if b.pinnedUniqueID != "" {
+		return b.pinnedUniqueID
+	}
+	return DeriveUniqueID(b.vendorID, b.productID, b.identityLabel, b.serialNumber)
+}
+
+// MatterWrite accepts NodeLabel, Location, and LocalConfigDisabled
+// per Matter §11.1.7. Other attributes are read-only.
+func (b *BasicInformation) MatterWrite(_ context.Context, attrID uint32, value any) error {
+	switch attrID {
+	case basicInfoAttrNodeLabel:
+		s, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("core: NodeLabel write expected string, got %T", value)
+		}
+		if err := b.checkLabelWrite(attrID, s); err != nil {
+			return err
+		}
+		b.mu.Lock()
+		b.nodeLabel = s
+		b.mu.Unlock()
+		b.dataVersion.Bump()
+		b.firePersistentWrite()
+		return nil
+	case basicInfoAttrLocation:
+		s, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("core: Location write expected string, got %T", value)
+		}
+		if err := b.checkLabelWrite(attrID, s); err != nil {
+			return err
+		}
+		b.mu.Lock()
+		b.location = s
+		b.mu.Unlock()
+		b.dataVersion.Bump()
+		b.firePersistentWrite()
+		return nil
+	case basicInfoAttrLocalConfigDisabled:
+		// Persistent across reboots per Matter §11.1.6.17. go-fabric
+		// has no physical config UI on the bridge, so the attribute is
+		// effectively a no-op; we accept the write but discard the
+		// value. Mirrors how matter.js + chip-tool treat headless
+		// bridges.
+		b.dataVersion.Bump()
+		return nil
+	}
+	// Any other attribute: UNSUPPORTED_WRITE for a served read-only one,
+	// UNSUPPORTED_ATTRIBUTE otherwise, as the definition judges them.
+	_, err := b.inst().ValidateWrite(attrID, value, nil)
+	return refusedWrite{sentinel: fmt.Errorf("%w: 0x%04X", errBasicInfoUnknown, attrID), status: err}
+}
+
+// checkLabelWrite holds a NodeLabel or Location write to the attribute's
+// constraint — NodeLabel "max 32", Location "2"
+// (packages/model/src/standard/elements/basic-information.element.ts:36,
+// :40 at 862ad75f) — and refuses a violation with CONSTRAINT_ERROR, as
+// matter.js's string-length validator does. Mirrors matter.js
+// packages/node/src/behavior/state/validation/constraint.ts:199-211 at
+// 862ad75f (ConstraintError, "String length of … is not within bounds");
+// the refusal used to surface as FAILURE.
+func (b *BasicInformation) checkLabelWrite(attrID uint32, s string) error {
+	if _, err := b.inst().CheckValue(attrID, s, nil); err != nil {
+		return refusedWrite{sentinel: fmt.Errorf("core: BasicInformation 0x%04X write of %d bytes", attrID, len(s)), status: err}
+	}
+	return nil
+}
+
+// MatterInvoke always rejects — BasicInformation has no commands.
+func (b *BasicInformation) MatterInvoke(_ context.Context, cmdID uint32, _ any) (any, error) {
+	return nil, im.UnsupportedCommandf("core: BasicInformation has no commands (got 0x%02X)", cmdID)
+}
+
+// MatterReportable lists the subscribe-able attributes.
+func (b *BasicInformation) MatterReportable() []uint32 {
+	return []uint32{
+		basicInfoAttrNodeLabel,
+		basicInfoAttrLocation,
+		basicInfoAttrReachable,
+	}
+}
+
+// MatterAttributes implements [contract.ClusterAttributeLister]
+// so wildcard subscribe / read enumerates the full attribute surface.
+// Apple Home builds its HAP service map from the post-CASE wildcard
+// subscribe — without VendorID / ProductID / NodeLabel / UniqueID
+// arriving in the initial-report stream Apple aborts at
+// HMMTRAccessoryPairingStep_BuildingHAPServicesAndCharacteristicsFromCHIP
+// with HAPErrorDomain Code 24. Globals (FeatureMap + ClusterRevision)
+// are merged in by the dispatcher.
+func (b *BasicInformation) MatterAttributes() []uint32 { return b.inst().MatterAttributes() }
+
+// SetNodeLabel updates NodeLabel out-of-band (e.g. from the config
+// UI or the boot-time restore of a persisted commissioner write, not
+// from a Matter write). Goes through the same length check as the
+// Matter write path. Does NOT fire the persistence hook — restores
+// must not echo back into the store.
+func (b *BasicInformation) SetNodeLabel(s string) error {
+	if len(s) > 32 {
+		return errors.New("core: NodeLabel exceeds 32 utf-8 bytes")
+	}
+	b.mu.Lock()
+	b.nodeLabel = s
+	b.mu.Unlock()
+	return nil
+}
+
+// OtaNodeInformation is what the OTA Software Update Requestor reads from
+// the root's BasicInformation (matter.js OtaSoftwareUpdateRequestorServer.ts
+// #basicInformationState, :1214-1220). LocalConfigDisabled reads false: the
+// root does not serve it (see MatterRead).
+func (b *BasicInformation) OtaNodeInformation() OtaNodeInformation {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return OtaNodeInformation{
+		VendorID:              b.vendorID,
+		ProductID:             b.productID,
+		SoftwareVersion:       b.softwareVersion,
+		SoftwareVersionString: b.softwareString,
+		HardwareVersion:       b.hardwareVersion,
+		Location:              b.location,
+	}
+}
+
+// SetSoftwareVersion sets SoftwareVersion and SoftwareVersionString to the
+// release the node now runs — after an applied OTA update. The string is
+// held to its "1 to 64" (basic-information.element.ts).
+func (b *BasicInformation) SetSoftwareVersion(version uint32, versionString string) error {
+	if versionString == "" || len(versionString) > 64 {
+		return fmt.Errorf("core: SoftwareVersionString must be 1 to 64 bytes (got %d)", len(versionString))
+	}
+	b.mu.Lock()
+	b.softwareVersion = version
+	b.softwareString = versionString
+	b.mu.Unlock()
+	b.dataVersion.Bump()
+	return nil
+}
+
+// SetLocation updates Location out-of-band (boot-time restore of a
+// persisted commissioner write). Same validation as the Matter write
+// path; does NOT fire the persistence hook.
+func (b *BasicInformation) SetLocation(s string) error {
+	if len(s) != 2 {
+		return fmt.Errorf("core: Location must be ISO-3166 2-letter (got len=%d)", len(s))
+	}
+	b.mu.Lock()
+	b.location = s
+	b.mu.Unlock()
+	return nil
+}
+
+// SetOnPersistentWrite wires a hook fired after every successful
+// Matter write to a non-volatile ("N" quality, Matter §11.1.6)
+// attribute — NodeLabel and Location — with the cluster's current
+// values. The daemon persists them so a commissioner-set label
+// survives a restart; matter.js gets the same via its persistent
+// behavior state. Pass nil to detach.
+func (b *BasicInformation) SetOnPersistentWrite(fn func(nodeLabel, location string)) {
+	b.mu.Lock()
+	b.onPersistentWrite = fn
+	b.mu.Unlock()
+}
+
+// firePersistentWrite snapshots the current NodeLabel/Location and
+// invokes the persistence hook outside the cluster lock.
+func (b *BasicInformation) firePersistentWrite() {
+	b.mu.RLock()
+	fn := b.onPersistentWrite
+	label := b.nodeLabel
+	loc := b.location
+	b.mu.RUnlock()
+	if fn != nil {
+		fn(label, loc)
+	}
+}
+
+// MatterEvents implements [contract.ClusterEventLister] so the
+// dispatcher synthesises the global EventList (0xFFFA) attribute
+// correctly for this cluster.
+// ReachableChanged (0x0003) is always included because the Reachable
+// attribute is always exposed on Root BasicInformation and BDBI, and the
+// event's conformance is "Reachable" — present exactly when the attribute
+// is present.
+func (b *BasicInformation) MatterEvents() []uint32 { return b.inst().MatterEvents() }
+
+// MatterDataVersion implements [contract.ClusterDataVersion].
+// Bumped on every successful NodeLabel / Location / LocalConfigDisabled
+// write so DataVersionFilter evaluation correctly detects the cluster
+// changed; controllers cache via this counter and skip the cluster on
+// re-reads when it stays unchanged.
+func (b *BasicInformation) MatterDataVersion() uint32 {
+	return b.dataVersion.Current()
+}
+
+// SetMatterEventEmitter implements [contract.EventReceiver].
+// Called by the bridge during topology assembly so the emit methods can
+// fire their events without the cluster holding a direct reference to
+// the bridge. Idempotent — re-wiring during topology rebuild replaces
+// the emitter cleanly.
+func (b *BasicInformation) SetMatterEventEmitter(emitter contract.EventEmitter) {
+	b.mu.Lock()
+	b.emitter = emitter
+	b.mu.Unlock()
+}
+
+// SetEndpoint stamps the endpoint id this BasicInformation server is
+// mounted on. Matter events carry the (endpoint, cluster, event) triple
+// so the commissioner can fan them out to the right subscription path.
+// The root endpoint is always 0 in standard topologies, but the bridge
+// injects the real value here so the cluster does not hard-code it.
+func (b *BasicInformation) SetEndpoint(endpoint uint16) {
+	b.mu.Lock()
+	b.endpoint = endpoint
+	b.mu.Unlock()
+}
+
+// EmitStartUp fires the Matter §11.1.8.1 StartUp event (id 0x0000,
+// priority Critical) with the current SoftwareVersion. No-op when the
+// emitter has not been wired yet — the daemon calls this once at startup
+// after topology assembly. Mirrors matter.js
+// packages/node/src/behaviors/basic-information/BasicInformationServer.ts
+// where the startup event is emitted with the softwareVersion value.
+func (b *BasicInformation) EmitStartUp() {
+	b.mu.RLock()
+	emitter := b.emitter
+	endpoint := b.endpoint
+	swVersion := b.softwareVersion
+	b.mu.RUnlock()
+	if emitter == nil {
+		b.logger().Warn("matter.basic_information.emit_startup_skipped",
+			slog.String("reason", "emitter nil — wiring race"))
+		return
+	}
+	b.logger().Info("matter.basic_information.emit_startup",
+		slog.Any("endpoint", endpoint), slog.Any("sw_version", swVersion))
+	emitter.MatterEmitEvent(endpoint, basicInfoClusterID, basicInfoEventStartUp,
+		StartUpEvent{SoftwareVersion: swVersion},
+		b.inst().EventPriority(basicInfoEventStartUp))
+}
+
+// EmitShutDown fires the Matter §11.1.8.2 ShutDown event (id 0x0001,
+// priority Critical, no fields). No-op when the emitter has not been
+// wired yet — the daemon calls this in its shutdown hook. Mirrors
+// matter.js basic-information.element.ts:91-95.
+func (b *BasicInformation) EmitShutDown() {
+	b.mu.RLock()
+	emitter := b.emitter
+	endpoint := b.endpoint
+	b.mu.RUnlock()
+	if emitter == nil {
+		return
+	}
+	emitter.MatterEmitEvent(endpoint, basicInfoClusterID, basicInfoEventShutDown,
+		ShutDownEvent{},
+		b.inst().EventPriority(basicInfoEventShutDown))
+}
+
+// EmitLeave fires the Matter §11.1.8.3 Leave event (id 0x0002, priority
+// Info) with the given fabricIndex. Called by the OperationalCredentials
+// cluster's RemoveFabric handler so subscribers learn which fabric
+// departed. No-op when the emitter has not been wired yet.
+func (b *BasicInformation) EmitLeave(fabricIndex uint8) {
+	b.mu.RLock()
+	emitter := b.emitter
+	endpoint := b.endpoint
+	b.mu.RUnlock()
+	if emitter == nil {
+		return
+	}
+	emitter.MatterEmitEvent(endpoint, basicInfoClusterID, basicInfoEventLeave,
+		LeaveEvent{FabricIndex: fabricIndex},
+		b.inst().EventPriority(basicInfoEventLeave))
+}
+
+// EmitReachableChanged fires the Matter §11.1.8.4 ReachableChanged event
+// (id 0x0003, priority Info) when the Reachable attribute transitions.
+// The event conformance is "Reachable", meaning it is defined whenever the
+// Reachable attribute is present. For the Root endpoint and BDBI clusters
+// Reachable is always exposed, so this method should be called whenever
+// the reachability state of the bridge or a bridged device changes.
+// No-op when the emitter has not been wired yet.
+func (b *BasicInformation) EmitReachableChanged(reachable bool) {
+	b.mu.RLock()
+	emitter := b.emitter
+	endpoint := b.endpoint
+	b.mu.RUnlock()
+	if emitter == nil {
+		return
+	}
+	emitter.MatterEmitEvent(endpoint, basicInfoClusterID, basicInfoEventReachableChanged,
+		ReachableChangedEvent{ReachableNewValue: reachable},
+		b.inst().EventPriority(basicInfoEventReachableChanged))
+}
+
+// IncreaseConfigurationVersion raises ConfigurationVersion by one — call it
+// when the node's functionality changes, e.g. a bridged device added or
+// removed — and returns the new value for the host to persist and hand back
+// as BasicInformationConfig.ConfigurationVersion: the version may never
+// decrease. The uint32 wraps to 1, never 0. Mirrors matter.js
+// BasicInformationServer.increaseConfigurationVersion /
+// nextConfigurationVersion. Subscribers learn of it through the owner's
+// attribute-change path (bridge.Bridge.IncreaseNodeConfigurationVersion).
+func (b *BasicInformation) IncreaseConfigurationVersion() uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.configurationVersion++
+	if b.configurationVersion == 0 {
+		b.configurationVersion = 1
+	}
+	b.dataVersion.Bump()
+	return b.configurationVersion
+}
+
+// RestoreConfigurationVersion installs a ConfigurationVersion the host
+// persisted from an earlier IncreaseConfigurationVersion; it never lowers
+// the current value, since the version may not decrease.
+func (b *BasicInformation) RestoreConfigurationVersion(v uint32) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if v > b.configurationVersion {
+		b.configurationVersion = v
+		b.dataVersion.Bump()
+	}
+}
+
+// logger is the BasicInformation's logger; a value built without its constructor
+// logs through slog.Default().
+func (b *BasicInformation) logger() *slog.Logger {
+	if b.log != nil {
+		return b.log
+	}
+	return slog.Default()
+}
